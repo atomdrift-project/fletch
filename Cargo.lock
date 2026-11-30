@@ -554,7 +554,7 @@ dependencies = [
 [[package]]
 name = "filefacts"
 version = "3.1.1"
-source = "git+https://github.com/atomdrift-project/filefacts.git#f41a605f95895008ae1a5bf91c9eb113b6eb6700"
+source = "git+https://github.com/atomdrift-project/filefacts.git#a1e388d1b2e87f16b39142f2bd9280a7ce98e4b4"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -2589,7 +2589,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#f41a605f95895008ae1a5bf91c9eb113b6eb6700"
+source = "git+https://github.com/atomdrift-project/filefacts.git#a1e388d1b2e87f16b39142f2bd9280a7ce98e4b4"
 dependencies = [
  "cc",
  "tree-sitter-language",
