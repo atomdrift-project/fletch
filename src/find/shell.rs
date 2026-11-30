@@ -2,9 +2,11 @@
 //! lifecycle hooks, and the command strings source code hands to a process.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use filefacts::RefKind;
+use filefacts::{RefKind, RefLocator};
+
+use crate::purl::Purl;
 
 use super::Lang;
 use super::found::{Found, position_in};
@@ -13,6 +15,9 @@ use super::urls;
 
 /// The characters that end one command and start the next.
 pub(super) const SEPARATORS: [char; 5] = [';', '&', '|', '\r', '\n'];
+
+/// Limit the work of looking up one variable through inherited stages.
+const MAX_ARG_STAGE_DEPTH: usize = 64;
 
 /// Where text handed to [`commands`] sits in the file.
 #[derive(Debug, Clone, Copy)]
@@ -94,8 +99,9 @@ pub(super) fn npm_hooks(values: &filefacts::Values, out: &mut Found<'_>) {
 /// ecosystem of the cross-distro managers (`apt` → Debian or Ubuntu, `apk` →
 /// Alpine or Wolfi) in the instructions after it, exec form included. A
 /// `FROM` naming an earlier stage (`FROM base`) inherits that stage's
-/// distro. Other text has no such context and uses each manager's dominant
-/// distro.
+/// distro and build arguments. Shell-form `RUN` can resolve literal argument
+/// defaults in package versions. Other text uses each manager's dominant
+/// distro and keeps dynamic versions unresolved.
 pub(super) fn commands(
     text: &str,
     place: Place<'_>,
@@ -110,9 +116,7 @@ pub(super) fn commands(
     } else {
         text.into()
     };
-    let mut distro = None;
-    // Each named build stage's distro, by its lower-cased name.
-    let mut stages = HashMap::new();
+    let mut docker = DockerStages::default();
     for line in joined.split('\n') {
         if out.is_full() {
             return;
@@ -120,30 +124,54 @@ pub(super) fn commands(
         if lang == Lang::Dockerfile {
             match instruction(line) {
                 Some(Instruction::From { image, stage }) => {
-                    distro = image.and_then(|image| {
-                        stages
-                            .get(&image.to_ascii_lowercase())
-                            .copied()
-                            .unwrap_or_else(|| image_distro(image))
-                    });
-                    if let Some(stage) = stage {
-                        stages.insert(stage.to_ascii_lowercase(), distro);
-                    }
+                    docker.start(image, stage);
+                    continue;
+                }
+                Some(Instruction::Arg(args)) => {
+                    docker.declare(args);
+                    continue;
+                }
+                Some(Instruction::Env(env)) => {
+                    docker.override_env(env);
                     continue;
                 }
                 Some(Instruction::Exec(words)) => {
                     let (at, _) = place.cite(&joined, line);
                     for part in words.split(SEPARATORS) {
-                        segment(part, (at, part), distro, source, out);
+                        segment(part, (at, part), docker.distro(), |_| None, source, out);
                     }
                     continue;
                 }
                 None => {}
             }
         }
+        let run = lang == Lang::Dockerfile
+            && line
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("RUN"));
+        let shadowed = if run && line.contains('$') {
+            run_assignments(line)
+        } else {
+            HashSet::new()
+        };
+        let default = |name: &str| {
+            if run && !shadowed.contains(name) {
+                docker.version(name)
+            } else {
+                None
+            }
+        };
         for part in line.split(SEPARATORS) {
             let part = part.trim();
-            segment(part, place.cite(&joined, part), distro, source, out);
+            segment(
+                part,
+                place.cite(&joined, part),
+                docker.distro(),
+                default,
+                source,
+                out,
+            );
         }
     }
 }
@@ -157,6 +185,8 @@ enum Instruction<'t> {
         image: Option<&'t str>,
         stage: Option<&'t str>,
     },
+    Arg(&'t str),
+    Env(&'t str),
     /// `RUN`/`CMD`/`ENTRYPOINT` in exec form (`RUN ["npm","install","x"]`):
     /// the words it runs, joined with spaces. The JSON array is one shell-less
     /// token to a shell reading, which would otherwise see none of its words.
@@ -178,6 +208,12 @@ fn instruction(line: &str) -> Option<Instruction<'_>> {
             .and_then(|_| words.next());
         return Some(Instruction::From { image, stage });
     }
+    if keyword.eq_ignore_ascii_case("ARG") {
+        return Some(Instruction::Arg(rest));
+    }
+    if keyword.eq_ignore_ascii_case("ENV") {
+        return Some(Instruction::Env(rest));
+    }
     if !["RUN", "CMD", "ENTRYPOINT"]
         .iter()
         .any(|i| keyword.eq_ignore_ascii_case(i))
@@ -188,12 +224,211 @@ fn instruction(line: &str) -> Option<Instruction<'_>> {
     Some(Instruction::Exec(words.join(" ")))
 }
 
+#[derive(Default)]
+struct DockerStages<'t> {
+    global: HashMap<&'t str, Option<&'t str>>,
+    named: HashMap<String, usize>,
+    stages: Vec<DockerStage<'t>>,
+}
+
+struct DockerStage<'t> {
+    distro: Option<Eco>,
+    parent: Option<usize>,
+    args: HashMap<&'t str, Option<&'t str>>,
+    env: HashSet<&'t str>,
+}
+
+impl<'t> DockerStages<'t> {
+    fn start(&mut self, image: Option<&str>, alias: Option<&str>) {
+        let parent = image.and_then(|name| self.named.get(&name.to_ascii_lowercase()).copied());
+        let distro = match parent {
+            Some(i) => self.stages[i].distro,
+            None => image.and_then(image_distro),
+        };
+        if let Some(alias) = alias {
+            self.named
+                .insert(alias.to_ascii_lowercase(), self.stages.len());
+        }
+        self.stages.push(DockerStage {
+            distro,
+            parent,
+            args: HashMap::new(),
+            env: HashSet::new(),
+        });
+    }
+
+    fn distro(&self) -> Option<Eco> {
+        self.stages.last().and_then(|stage| stage.distro)
+    }
+
+    fn declare(&mut self, args: &'t str) {
+        for word in docker_words(args) {
+            let (name, value) = word
+                .split_once('=')
+                .map_or((word, None), |(n, v)| (n, Some(v)));
+            if !variable_name(name) {
+                continue;
+            }
+            if let Some(stage) = self.stages.last_mut() {
+                if let Some(value) = value
+                    .map(literal_version)
+                    .or_else(|| self.global.get(name).copied())
+                {
+                    stage.args.insert(name, value);
+                }
+            } else {
+                self.global.insert(name, value.and_then(literal_version));
+            }
+        }
+    }
+
+    fn override_env(&mut self, env: &'t str) {
+        let Some(stage) = self.stages.last_mut() else {
+            return;
+        };
+        // Both ENV NAME=value [NAME=value ...] and legacy ENV NAME value.
+        let mut words = docker_words(env);
+        if let Some(first) = words.next() {
+            stage.env.insert(
+                first
+                    .split('=')
+                    .next()
+                    .unwrap_or(first)
+                    .trim_matches(['\'', '"']),
+            );
+            if first.contains('=') {
+                stage.env.extend(words.filter_map(|word| {
+                    word.split_once('=')
+                        .map(|(name, _)| name.trim_matches(['\'', '"']))
+                }));
+            }
+        }
+    }
+
+    fn version(&self, name: &str) -> Option<&'t str> {
+        let mut stage = self.stages.last()?;
+        let mut value = None;
+        // Bound work per reference in a long chain of inherited stages.
+        // An inherited ENV overrides ARG even when ARG is declared locally.
+        for _ in 0..MAX_ARG_STAGE_DEPTH {
+            if stage.env.contains(name) {
+                return None;
+            }
+            value = value.or_else(|| stage.args.get(name).copied());
+            match stage.parent {
+                Some(i) => stage = &self.stages[i],
+                None => return value.flatten(),
+            }
+        }
+        None
+    }
+}
+
+/// Split Docker ARG/ENV words without treating spaces inside values as keys.
+fn docker_words(text: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    text.split(move |c: char| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else {
+                return c.is_whitespace();
+            }
+        }
+        false
+    })
+    .filter(|word| !word.is_empty())
+}
+
+fn variable_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn literal_version(value: &str) -> Option<&str> {
+    let value = ['\'', '"']
+        .into_iter()
+        .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(value);
+    (!value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-!:~".contains(&b)))
+    .then_some(value)
+}
+
+/// A shadowed ARG cannot supply a reliable default for this shell line.
+fn run_assignments(line: &str) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    for part in line.split(SEPARATORS) {
+        let mut words = part.split_whitespace();
+        let first = words.next();
+        if first == Some("unset") {
+            names.extend(words);
+        } else {
+            names.extend(first.into_iter().chain(words).filter_map(|word| {
+                let (name, value) = word.split_once('=')?;
+                (variable_name(name) && !value.starts_with('=')).then_some(name)
+            }));
+        }
+    }
+    names
+}
+
+fn package_reference<'a>(
+    eco: Eco,
+    arg: &str,
+    part: &str,
+    default: impl FnOnce(&str) -> Option<&'a str>,
+) -> Option<(RefLocator, RefKind)> {
+    let locator = pm_token_locator(eco, arg)?;
+    if !arg.contains(['$', '`']) {
+        return Some((locator, RefKind::Command));
+    }
+    let exact = arg.split_once('$').and_then(|(prefix, name)| {
+        let name = name
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(name);
+        let quoted = position_in(part, arg)
+            .and_then(|at| at.checked_sub(1))
+            .is_some_and(|at| part.as_bytes()[at] == b'\'');
+        if quoted || !variable_name(name) {
+            return None;
+        }
+        let value = default(name)?;
+        let RefLocator::Purl(purl) = pm_token_locator(eco, &format!("{prefix}{value}"))? else {
+            return None;
+        };
+        Purl::parse(&purl)
+            .ok()?
+            .pins_exact_version()
+            .then_some(RefLocator::Purl(purl))
+    });
+    // A known name with an unknown pin is still evidence. Undefined keeps
+    // it out of fetch selection, where an unpinned PURL would select latest.
+    Some(exact.map_or((locator, RefKind::Undefined), |pin| (pin, RefKind::Command)))
+}
+
 /// Recognize the install command in one separator-delimited `part`, cited at
 /// `at` (searched for when `None`) by `evidence`.
-fn segment(
+fn segment<'a>(
     part: &str,
     (at, evidence): (Option<u64>, &str),
     distro: Option<Eco>,
+    default: impl Fn(&str) -> Option<&'a str>,
     source: &str,
     out: &mut Found<'_>,
 ) {
@@ -234,10 +469,12 @@ fn segment(
         }
         packages
     };
-    let locators = packages
+    for (locator, kind) in packages
         .into_iter()
-        .filter_map(|arg| pm_token_locator(eco, arg));
-    out.push(locators, RefKind::Command, source, evidence, at);
+        .filter_map(|arg| package_reference(eco, arg, part, &default))
+    {
+        out.push([locator], kind, source, evidence, at);
+    }
 }
 
 /// A package-manager invocation among a command's words.
@@ -793,6 +1030,109 @@ mod tests {
                 "pkg:fedora/httpd",
             ],
         );
+    }
+
+    #[test]
+    fn dockerfile_resolves_default_pins_at_their_install_sites() {
+        let df = r#"ARG TY=0.0.103
+FROM python:3.14-alpine AS build
+ARG TY
+ARG SEMGREP="1.184.0"
+RUN VIRTUAL_ENV=/venvs/ty uv pip install ty==${TY} \
+    && VIRTUAL_ENV=/venvs/semgrep uv pip install "semgrep==$SEMGREP"
+FROM build AS child
+RUN pip install child==$TY
+ENV DESCRIPTION="two words" TY=0.0.104
+ARG TY=0.0.105
+RUN pip install overridden==$TY
+FROM python:3.14-alpine
+RUN pip install unrelated==$TY
+"#;
+        let discovery = references_in_bytes(df.as_bytes(), "Dockerfile");
+        let locations: Vec<_> = discovery
+            .references
+            .iter()
+            .filter_map(|r| {
+                let RefLocator::Purl(purl) = &r.locator else {
+                    return None;
+                };
+                Some((purl.as_str(), r.is_fetch_target(), r.offset))
+            })
+            .collect();
+        let line = |needle: &str| df.find(needle).map(|at| at as u64);
+        assert_eq!(
+            locations,
+            [
+                ("pkg:pypi/ty@0.0.103", true, line("RUN VIRTUAL_ENV")),
+                (
+                    "pkg:pypi/semgrep@1.184.0",
+                    true,
+                    line("VIRTUAL_ENV=/venvs/semgrep")
+                ),
+                (
+                    "pkg:pypi/child@0.0.103",
+                    true,
+                    line("RUN pip install child")
+                ),
+                (
+                    "pkg:pypi/overridden",
+                    false,
+                    line("RUN pip install overridden")
+                ),
+                (
+                    "pkg:pypi/unrelated",
+                    false,
+                    line("RUN pip install unrelated")
+                ),
+            ]
+        );
+        assert!(discovery.references[0].evidence.contains("ty==${TY}"));
+    }
+
+    #[test]
+    fn dynamic_pins_remain_visible_without_fetching_latest() {
+        let df = r#"FROM alpine
+RUN pip install early==$V
+ARG V=1.2.3
+RUN V=2.0 && pip install assigned==$V
+RUN pip install 'quoted==$V'
+RUN ["pip","install","exec==$V"]
+ARG V=${EXTERNAL}
+RUN pip install both==$V both
+"#;
+        let actual: Vec<_> = references_in_bytes(df.as_bytes(), "Dockerfile")
+            .references
+            .into_iter()
+            .filter_map(|r| {
+                let fetch = r.is_fetch_target();
+                let RefLocator::Purl(purl) = r.locator else {
+                    return None;
+                };
+                Some((purl, fetch))
+            })
+            .collect();
+        let expected = [
+            ("pkg:pypi/early", false),
+            ("pkg:pypi/assigned", false),
+            ("pkg:pypi/quoted", false),
+            ("pkg:pypi/exec", false),
+            ("pkg:pypi/both", false),
+            ("pkg:pypi/both", true),
+        ];
+        assert_eq!(actual, expected.map(|(p, fetch)| (p.to_owned(), fetch)));
+    }
+
+    #[test]
+    fn deep_docker_stage_inheritance_leaves_a_nonfetchable_reference() {
+        use std::fmt::Write as _;
+        let mut df = String::from("FROM alpine AS s0\nARG V=1.2.3\n");
+        for i in 0..MAX_ARG_STAGE_DEPTH {
+            writeln!(df, "FROM s{i} AS s{}", i + 1).unwrap();
+        }
+        df.push_str("RUN pip install tool==$V\n");
+        let discovery = references_in_bytes(df.as_bytes(), "Dockerfile");
+        assert_eq!(discovery.references.len(), 1);
+        assert!(!discovery.references[0].is_fetch_target());
     }
 
     #[test]
