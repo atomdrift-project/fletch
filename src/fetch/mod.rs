@@ -40,7 +40,7 @@ pub use batch::{FetchBudget, UrlFetches, fetch_references};
 pub use cache::{BlobCache, RawSink, RecordedSource, refs_dir};
 pub(crate) use cache::{
     CachedMeta, META_TTL_IMMUTABLE, cached_github_api, cached_metadata, cached_metadata_digest,
-    cached_metadata_status, cached_post, store_metadata,
+    cached_metadata_status, cached_post, cached_range_headers, store_metadata,
 };
 pub(crate) use coordinate::{
     is_crates_io, is_http_url, is_web_scheme, percent_decode, repository_base, safe_coordinate,

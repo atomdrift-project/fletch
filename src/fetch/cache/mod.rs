@@ -881,6 +881,32 @@ pub(crate) fn cached_metadata_status(
     })
 }
 
+/// The response headers `url` answers a one-byte ranged GET with, through the
+/// metadata cache: for a fact a server states only in a header (when an
+/// immutable release archive was built) without downloading the archive. A
+/// server that ignores the range overruns the one-byte ceiling and fails, so
+/// an archive is never pulled whole by accident. The body is a byte of an
+/// archive, not a document, so it is never recorded as a provenance source.
+pub(crate) fn cached_range_headers(
+    url: &str,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<(String, String)>, FetchError> {
+    const RANGE: &[(&str, &str)] = &[("Range", "bytes=0-0")];
+    let key = headed_cache_key(url, RANGE);
+    if let Some((_, meta)) = cache.fresh(&key, cache.meta_ttl()) {
+        crate::metrics::metadata(url, Some(Served::Cache), Some(0));
+        return Ok(meta.headers);
+    }
+    let fetched = net
+        .send(&Request::get(url).with_headers(RANGE).max_bytes(1))
+        .inspect_err(|_| crate::metrics::metadata(url, None, None))?;
+    let meta = CachedMeta::of(&fetched);
+    cache.put(&key, &fetched.bytes, &meta);
+    crate::metrics::metadata(url, Some(Served::Network), Some(fetched.bytes.len()));
+    Ok(meta.headers)
+}
+
 /// The SHA-256 of the document [`cached_metadata_status`] would serve for
 /// `url` from cache, read from the entry's sidecar alone: a reader holding a
 /// parse of those very bytes need not read them again. `None` when the
