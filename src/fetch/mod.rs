@@ -24,6 +24,7 @@ mod coordinate;
 mod coverage;
 pub(crate) mod digest;
 mod go_hash;
+mod http_log;
 mod record;
 mod requirement;
 mod resolve;

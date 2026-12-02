@@ -573,7 +573,7 @@ impl HttpFetch {
                     } else {
                         attempt
                     };
-                    attempt.send().map_err(|error| {
+                    super::http_log::send(attempt).map_err(|error| {
                         // The kernel has already sent its SYN several times
                         // over: asking again waits as long for the same
                         // silence.
@@ -662,7 +662,7 @@ impl HttpFetch {
             if let Some(token) = token {
                 req = req.bearer_auth(token);
             }
-            let resp = req.send().map_err(map_send_err)?;
+            let resp = super::http_log::send(req).map_err(map_send_err)?;
             if !self.wait_out(&host, &key, &resp, &mut waits, deadline, false)? {
                 break resp;
             }
@@ -906,10 +906,14 @@ fn read_body_capped(
     {
         return Err(FetchError::TooLarge);
     }
+    let exchange = super::http_log::of(&resp);
     let Some(path) = spool else {
         let capacity = declared.map_or(0, |len| usize::try_from(len.min(limit)).unwrap_or(0));
         let mut bytes = Vec::with_capacity(capacity);
-        copy_bounded(resp, &mut bytes, limit, deadline, meter)?;
+        let copied = copy_bounded(resp, &mut bytes, limit, deadline, meter)?;
+        if let Some(exchange) = exchange {
+            exchange.received(copied);
+        }
         return Ok(bytes);
     };
     let spool_error = |e: std::io::Error| {
@@ -918,22 +922,26 @@ fn read_body_capped(
     };
     let file = crate::fetch::cache::create_private(path).map_err(spool_error)?;
     let mut out = std::io::BufWriter::new(file);
-    copy_bounded(resp, &mut out, limit, deadline, meter)?;
+    let copied = copy_bounded(resp, &mut out, limit, deadline, meter)?;
+    if let Some(exchange) = exchange {
+        exchange.received(copied);
+    }
     out.flush().map_err(spool_error)?;
     Ok(Vec::new())
 }
 
 /// Copy `r` to its end into `out`, refusing more than `limit` bytes and giving
-/// up once `deadline` passes. The deadline is checked between reads, so it can
-/// be overrun by at most one read's own timeout. Every byte read is added to
-/// `meter`, including those of a body then refused.
+/// up once `deadline` passes, and return how many were copied. The deadline is
+/// checked between reads, so it can be overrun by at most one read's own
+/// timeout. Every byte read is added to `meter`, including those of a body
+/// then refused.
 fn copy_bounded(
     mut r: impl Read,
     out: &mut impl Write,
     limit: u64,
     deadline: Instant,
     meter: Option<&AtomicU64>,
-) -> Result<(), FetchError> {
+) -> Result<u64, FetchError> {
     let mut copied = 0u64;
     let mut chunk = [0u8; 16 * 1024];
     loop {
@@ -941,7 +949,7 @@ fn copy_bounded(
             return Err(FetchError::Timeout);
         }
         let n = match r.read(&mut chunk) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(copied),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(FetchError::Transport(printable(&e.to_string()))),
@@ -1622,7 +1630,7 @@ mod tests {
     /// [`copy_bounded`] into memory.
     fn read_bounded(r: impl Read, limit: u64, deadline: Instant) -> Result<Vec<u8>, FetchError> {
         let mut bytes = Vec::new();
-        copy_bounded(r, &mut bytes, limit, deadline, None).map(|()| bytes)
+        copy_bounded(r, &mut bytes, limit, deadline, None).map(|_| bytes)
     }
 
     #[test]
