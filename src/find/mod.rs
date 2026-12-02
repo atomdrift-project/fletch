@@ -33,6 +33,21 @@ use found::Found;
 
 pub use source::{import_calls, python_imports};
 
+/// The [`Reference::source`] tags of fletch's recognizers that a consumer
+/// tells apart: a misspelt constant fails to compile, where a misspelt
+/// literal silently matches nothing.
+pub mod tag {
+    /// A package a source file imports or `require`s by a literal name.
+    pub const AST_CALL: &str = "ast-call";
+    /// A Python import: only a candidate, since a module name does not
+    /// establish which distribution provides it.
+    pub const AST_PYTHON_IMPORT_CANDIDATE: &str = "ast-python-import-candidate";
+    /// A URL a fetch call in source code downloads.
+    pub const AST_FETCH_CALL: &str = "ast-fetch-call";
+    /// A browser proxy auto-config URL a script installs.
+    pub const AST_BROWSER_PAC_URL: &str = "ast-browser-pac-url";
+}
+
 /// What discovery found in one file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[non_exhaustive]

@@ -46,7 +46,7 @@ const SHELL_EXECUTION: &str = "vscode-shell-execution";
 /// The source of a process command whose text was resolved through bindings.
 const RESOLVED_COMMAND: &str = "resolved-process-command";
 /// The source of a browser proxy PAC URL.
-const PAC_URL: &str = "ast-browser-pac-url";
+const PAC_URL: &str = super::tag::AST_BROWSER_PAC_URL;
 
 /// What an expression resolves to.
 #[derive(Debug, Clone)]

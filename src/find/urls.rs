@@ -647,7 +647,7 @@ pub(super) fn fetch_calls(symbols: &[Symbol]) -> Discovery {
             let mut reference = Reference::new(
                 RefLocator::Url(url),
                 RefKind::UrlFetch,
-                "ast-fetch-call",
+                super::tag::AST_FETCH_CALL,
                 word,
             );
             reference.offset = *offset;

@@ -293,8 +293,8 @@ pub(super) fn literal_specifier(raw: &str) -> Option<&str> {
 /// distribution provides it.
 pub(super) const fn import_source(eco: Eco) -> &'static str {
     match eco {
-        Eco::Pypi => "ast-python-import-candidate",
-        _ => "ast-call",
+        Eco::Pypi => super::tag::AST_PYTHON_IMPORT_CANDIDATE,
+        _ => super::tag::AST_CALL,
     }
 }
 
