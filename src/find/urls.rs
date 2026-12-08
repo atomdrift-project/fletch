@@ -145,7 +145,7 @@ fn unglued_end(url: &str) -> usize {
 /// happens to name — so the URL is dropped. Later on, the host is still worth
 /// reporting, so the URL is cut back to the last directory (or the query)
 /// that is all literal, never to half a file name.
-fn untemplated(url: &str) -> Option<&str> {
+pub(super) fn untemplated(url: &str) -> Option<&str> {
     // One forward pass: a run of backslashes is stepped over whole, so a long
     // run costs its length once rather than once per backslash in it.
     let mut stop = url.len();
@@ -279,14 +279,14 @@ fn normalize_git_target(s: &str) -> Option<String> {
 /// their value — so an option's value (`curl -o payload.sh`, `iwr -OutFile
 /// a.ps1`) is never mistaken for the target.
 #[derive(Debug)]
-struct FetchTool {
-    names: &'static [&'static str],
-    takes_value: fn(&str) -> bool,
+pub(super) struct FetchTool {
+    pub(super) names: &'static [&'static str],
+    pub(super) takes_value: fn(&str) -> bool,
     /// Whether `--url <target>` / `--url=<target>` names a target.
-    url_option: bool,
+    pub(super) url_option: bool,
 }
 
-const CURL: FetchTool = FetchTool {
+pub(super) const CURL: FetchTool = FetchTool {
     names: &["curl", "curl.exe"],
     takes_value: |opt| {
         gnu_option_takes_value(
@@ -365,7 +365,7 @@ const CURL: FetchTool = FetchTool {
     url_option: true,
 };
 
-const WGET: FetchTool = FetchTool {
+pub(super) const WGET: FetchTool = FetchTool {
     names: &["wget", "wget.exe"],
     takes_value: |opt| {
         gnu_option_takes_value(
@@ -420,6 +420,31 @@ const WGET: FetchTool = FetchTool {
                 "user-agent",
                 "wait",
                 "waitretry",
+            ],
+        )
+    },
+    url_option: false,
+};
+
+pub(super) const BSD_FETCH: FetchTool = FetchTool {
+    names: &["fetch"],
+    takes_value: |opt| {
+        gnu_option_takes_value(
+            opt,
+            "BFiNoOSTw",
+            &[
+                "bind-address",
+                "ca-cert",
+                "ca-path",
+                "cert",
+                "cipher",
+                "crl",
+                "if-modified-since",
+                "key",
+                "output",
+                "referer",
+                "timeout",
+                "user-agent",
             ],
         )
     },
@@ -553,7 +578,7 @@ fn powershell_option_takes_value(opt: &str) -> bool {
 /// A conservative host/path check used only after a recognized fetch command:
 /// a dotted host name or an IPv4 address, an optional numeric port, and an
 /// optional path.
-fn looks_like_protocolless_url(value: &str) -> bool {
+pub(super) fn looks_like_protocolless_url(value: &str) -> bool {
     if value.is_empty()
         || value.contains(['\\', '"', '\'', '`', '|', ';', '<', '>', '(', ')'])
         || value.contains("//")
@@ -677,13 +702,19 @@ pub(super) fn fetch_calls(symbols: &[Symbol]) -> Discovery {
         else {
             continue;
         };
-        let command = tool_name(target);
-        let tool = match command {
-            "curl" => &CURL,
-            "wget" => &WGET,
+        let (command, tool, arg_slice, allow_protocolless) = match tool_name(target) {
+            "curl" => ("curl", &CURL, args.as_slice(), true),
+            "wget" => ("wget", &WGET, args.as_slice(), true),
+            "fetch" => ("fetch", &BSD_FETCH, args.as_slice(), false),
+            "busybox" => match args.first() {
+                Some(Arg::Identifier { name } | Arg::String { value: name }) if name == "wget" => {
+                    ("wget", &WGET, &args[1..], true)
+                }
+                _ => continue,
+            },
             _ => continue,
         };
-        let words = args.iter().map(|arg| {
+        let words = arg_slice.iter().map(|arg| {
             let word = match arg {
                 Arg::String { value } => value.as_str(),
                 Arg::Identifier { name } => name.as_str(),
@@ -693,15 +724,20 @@ pub(super) fn fetch_calls(symbols: &[Symbol]) -> Discovery {
         });
         for target in tool.targets(words) {
             let Target::Word(word) = target else {
-                out.unresolved.push(UnresolvedFetchCall {
-                    command: command.to_owned(),
-                    offset: *offset,
-                });
+                // Only flag unresolved gaps for unambiguous downloaders
+                // (`curl`/`wget`), not `fetch` which scripts also define as a
+                // helper function name.
+                if allow_protocolless {
+                    out.unresolved.push(UnresolvedFetchCall {
+                        command: command.to_owned(),
+                        offset: *offset,
+                    });
+                }
                 break;
             };
             let url = if is_http_url(word) {
                 word.to_owned()
-            } else if looks_like_protocolless_url(word) {
+            } else if allow_protocolless && looks_like_protocolless_url(word) {
                 format!("https://{word}")
             } else {
                 continue;

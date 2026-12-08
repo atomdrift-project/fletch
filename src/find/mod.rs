@@ -20,7 +20,9 @@ mod glib;
 mod js;
 mod purl_token;
 mod ruby;
+mod script_vars;
 mod shell;
+mod shell_vars;
 mod source;
 mod urls;
 
@@ -128,6 +130,11 @@ pub fn references(parsed: &ParsedFile<'_>) -> Discovery {
                 Lang::Dockerfile
             };
             shell::scan(lang, &mut found);
+            if file_type == FileType::Shell {
+                shell_vars::scan(parsed, &mut found);
+            } else {
+                shell_vars::scan_dockerfile_runs(parsed, &mut found);
+            }
             // A parsed shell script's `curl`/`wget` targets come from its
             // call facts (see `facts`), which know a comment or a printed
             // string from a command; reading the text as well would report
@@ -139,14 +146,30 @@ pub fn references(parsed: &ParsedFile<'_>) -> Discovery {
             }
         }
         FileType::JavaScript | FileType::TypeScript => js::scan(parsed, &mut found),
-        FileType::Python if !python_stub => source::scan_python(parsed, &mut found),
+        FileType::Python if !python_stub => {
+            source::scan_python(parsed, &mut found);
+            script_vars::scan_python(parsed, &mut found);
+        }
         FileType::PowerShell => {
+            script_vars::scan_powershell(parsed, &mut found);
             if let Some(text) = found.text() {
                 // An explicit URL keeps its whole command line as evidence, so
                 // the fetch boundary sees `irm https://… | iex` as one edge.
                 urls::urls(text, Lang::PowerShell.label(), &mut found);
                 urls::bare_fetch_urls(text, Lang::PowerShell, &mut found);
             }
+        }
+        FileType::SystemdService => {
+            shell_vars::scan_systemd_exec_lines(parsed, &mut found);
+        }
+        FileType::DesktopEntry => {
+            shell_vars::scan_desktop_entry(parsed, &mut found);
+        }
+        FileType::Plist => {
+            shell_vars::scan_plist_program_args(parsed, &mut found);
+        }
+        FileType::Text | FileType::Unknown => {
+            shell_vars::scan_embedded_or_crontab(parsed, &mut found);
         }
         _ => {}
     }
@@ -277,7 +300,20 @@ const STRING_SOURCE: &str = "string";
 /// cites where the extractor found its run: for a decoded string that is the
 /// encoded run, since the decoded text appears nowhere in the file.
 fn strings(parsed: &ParsedFile<'_>, out: &mut Found<'_>) {
+    const MAX_DECODED_SHELL_STRINGS: usize = 4;
+    let mut decoded_shells = 0usize;
     for s in parsed.text().iter() {
+        if s.method != filefacts::stng::StringMethod::RawScan
+            && decoded_shells < MAX_DECODED_SHELL_STRINGS
+            && (s.value.contains("http://") || s.value.contains("https://"))
+            && (s.value.contains("curl")
+                || s.value.contains("wget")
+                || s.value.contains("fetch")
+                || s.value.contains("python"))
+        {
+            decoded_shells += 1;
+            shell_vars::scan_decoded_string(&s.value, s.data_offset, out);
+        }
         for url in urls::extract_urls(&s.value) {
             // A VSIX absence can become evidence about the specific fetch
             // which consumes it. Cite the URL itself only when the decoded

@@ -2,6 +2,30 @@
 
 All notable changes to fletch. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.2.0 (2026-12-08)
+
+### Features
+
+- Expand shell variables, loops and helper functions, so templated dropper URLs no longer hide.
+- Expand variable-built download URLs in Python and PowerShell.
+- Read download commands in systemd units, desktop launchers and XML launchd plists.
+- Unmask backslash-riddled URLs, hex-quoted shell words and brace-expanded downloaders.
+- Follow download commands buried in encoded strings and inline `python -c` code.
+- Catch BusyBox wget and BSD `fetch` downloads in shell scripts.
+- Resolve Dockerfile `ARG` defaults in package version pins, including inherited stages.
+- Date recent WordPress releases from archive headers, exposing release bursts at the cost of extra requests.
+- Log every HTTP exchange under the `http` target; query strings are logged too.
+- Export the reference source tags consumers match on as `find::tag`.
+
+### Fixes
+
+- Without a token, GitHub lookups read the commit feed; stars, license and archived status stay unknown.
+- Fall back to the commit feed when the GitHub API is unavailable.
+- Custom `Fetch` backends must report their GitHub token, or GitHub lookups skip the API.
+- Never fetch the latest release for a package pinned to an unresolved variable.
+- Stop swallowing typographic quotes into URLs.
+- Split URLs glued to the next URL or word, as font notices do.
+
 ## 3.1.0 (2026-11-22)
 
 ### Features
