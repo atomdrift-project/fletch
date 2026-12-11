@@ -38,9 +38,14 @@ use super::disk::{self, MARKER, Trusted};
 
 /// Default retention window, in days. Override with `FLETCH_CACHE_TTL_DAYS`.
 const DEFAULT_TTL_DAYS: u64 = 30;
-/// Default byte ceiling: 10 GiB, for fetched package artifacts. Override with
-/// `FLETCH_CACHE_MAX_BYTES`.
-const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Default byte ceiling: 8 GiB, for fetched package artifacts. A server that
+/// keeps more raises it with [`set_max_bytes`]; `FLETCH_CACHE_MAX_BYTES`
+/// overrides either.
+const DEFAULT_MAX_BYTES: u64 = 8 << 30;
+/// Default free-space floor: 16 GiB. A filesystem with less free than this
+/// gets cache entries back, past what the byte ceiling alone would evict.
+/// Override with `FLETCH_CACHE_MIN_FREE_BYTES`.
+const DEFAULT_MIN_FREE_BYTES: u64 = 16 << 30;
 /// Default entry ceiling. A worker scanning at volume reads a registry
 /// document for nearly every package it meets, so this is sized for a server,
 /// not a desktop; the byte ceiling still bounds a smaller machine. Spread over
@@ -70,25 +75,64 @@ pub(crate) struct Limits {
     pub(crate) max_bytes: u64,
     /// Likewise for the entry count. Usually the binding ceiling.
     pub(crate) max_entries: usize,
+    /// Then, while the cache's filesystem has less than this free, delete the
+    /// oldest until it has it again. Zero: no floor.
+    pub(crate) min_free_bytes: u64,
+}
+
+/// This process's limits, read once: from the environment over the defaults,
+/// or over the ceiling [`set_max_bytes`] gave.
+static LIMITS: OnceLock<Limits> = OnceLock::new();
+
+/// Set this process's byte ceiling for the blob cache, in place of the 8 GiB
+/// default: a server keeps far more of what it fetches than a one-off scan.
+/// `FLETCH_CACHE_MAX_BYTES` still overrides it. The limits are read once, so
+/// call this before the cache is first used.
+///
+/// # Errors
+///
+/// The ceiling in force, when the limits were read before this call.
+pub fn set_max_bytes(bytes: u64) -> Result<(), u64> {
+    let mut set = false;
+    let limits = LIMITS.get_or_init(|| {
+        set = true;
+        Limits::read(bytes)
+    });
+    if set { Ok(()) } else { Err(limits.max_bytes) }
 }
 
 impl Limits {
-    /// The defaults, overridden by `FLETCH_CACHE_TTL_DAYS`,
-    /// `FLETCH_CACHE_MAX_BYTES` and `FLETCH_CACHE_MAX_ENTRIES`. Read once per
-    /// process; an unset, unparsable or zero value keeps the default.
+    /// This process's limits: the defaults, or the ceiling [`set_max_bytes`]
+    /// gave, overridden by `FLETCH_CACHE_TTL_DAYS`, `FLETCH_CACHE_MAX_BYTES`,
+    /// `FLETCH_CACHE_MAX_ENTRIES` and `FLETCH_CACHE_MIN_FREE_BYTES`. Read once
+    /// per process; an unset, unparsable or zero value keeps the default.
     pub(crate) fn from_env() -> Self {
-        static LIMITS: OnceLock<Limits> = OnceLock::new();
-        *LIMITS.get_or_init(|| {
-            let days = positive("FLETCH_CACHE_TTL_DAYS").unwrap_or(DEFAULT_TTL_DAYS);
-            let limits = Self {
-                // Saturating, so an absurd value cannot overflow.
-                max_age: Duration::from_secs(days.saturating_mul(24 * 60 * 60)),
-                max_bytes: positive("FLETCH_CACHE_MAX_BYTES").unwrap_or(DEFAULT_MAX_BYTES),
-                max_entries: positive("FLETCH_CACHE_MAX_ENTRIES").unwrap_or(DEFAULT_MAX_ENTRIES),
-            };
-            tracing::debug!(target: "cache_sweep", ?limits, "blob cache limits");
-            limits
-        })
+        *LIMITS.get_or_init(|| Self::read(DEFAULT_MAX_BYTES))
+    }
+
+    /// The limits the environment sets over these defaults.
+    fn read(max_bytes: u64) -> Self {
+        let days = positive("FLETCH_CACHE_TTL_DAYS").unwrap_or(DEFAULT_TTL_DAYS);
+        let limits = Self {
+            // Saturating, so an absurd value cannot overflow.
+            max_age: Duration::from_secs(days.saturating_mul(24 * 60 * 60)),
+            max_bytes: positive("FLETCH_CACHE_MAX_BYTES").unwrap_or(max_bytes),
+            max_entries: positive("FLETCH_CACHE_MAX_ENTRIES").unwrap_or(DEFAULT_MAX_ENTRIES),
+            min_free_bytes: positive("FLETCH_CACHE_MIN_FREE_BYTES")
+                .unwrap_or(DEFAULT_MIN_FREE_BYTES),
+        };
+        tracing::info!(target: "cache_sweep", ?limits, "blob cache limits");
+        limits
+    }
+
+    /// The bytes written to the cache between two write-triggered sweeps: a
+    /// tenth of the byte ceiling, and at most half the free-space floor, so
+    /// the cache cannot write its way through the floor between two looks.
+    fn sweep_every(&self) -> u64 {
+        match self.min_free_bytes / 2 {
+            0 => self.max_bytes / 10,
+            half => half.min(self.max_bytes / 10),
+        }
     }
 }
 
@@ -272,15 +316,16 @@ impl Written {
     /// Count one entry of `bytes`. Once these writes call for a sweep, returns
     /// the tally that did and starts it over.
     ///
-    /// Bytes trigger at a tenth of the byte ceiling, so the cache runs at most
-    /// about a tenth past it between sweeps: the ceiling guards the disk, and
-    /// a worker can download many times it in a day. Entries trigger at the
+    /// Bytes trigger at [`Limits::sweep_every`], so the cache runs at most
+    /// about a tenth past its ceiling between sweeps, and never through the
+    /// free-space floor: the ceiling guards the disk, and a worker can
+    /// download many times it in a day. Entries trigger at the
     /// whole entry ceiling, since overshooting that costs inodes, not space,
     /// and each trigger walks the entire cache.
     fn add(&mut self, bytes: u64, limits: &Limits) -> Option<Self> {
         self.entries += 1;
         self.bytes = self.bytes.saturating_add(bytes);
-        (self.entries >= limits.max_entries || self.bytes >= limits.max_bytes / 10)
+        (self.entries >= limits.max_entries || self.bytes >= limits.sweep_every())
             .then(|| std::mem::take(self))
     }
 }
@@ -347,8 +392,20 @@ fn run(root: &Path, limits: &Limits, force: bool) {
             return;
         }
     };
-    if !force && !due(root) {
+    // A filesystem short of its floor is swept now, whatever the marker says:
+    // it is the one look that cannot wait a day.
+    let short = disk::free_bytes(root).map_or(0, |free| limits.min_free_bytes.saturating_sub(free));
+    if !force && short == 0 && !due(root) {
         return;
+    }
+    if short > 0 {
+        tracing::warn!(
+            target: "cache_sweep",
+            root = %root.display(),
+            short_bytes = short,
+            min_free_bytes = limits.min_free_bytes,
+            "the cache's filesystem is short of free space; evicting past the ceiling"
+        );
     }
     // Mark the start (mtime = now) so a racing process sees a fresh marker
     // and skips.
@@ -381,13 +438,22 @@ fn run(root: &Path, limits: &Limits, force: bool) {
     // sitting at the ceiling from re-triggering a sweep on the very next write.
     // Divide before multiplying so a `u64::MAX`/`usize::MAX` ceiling can't
     // overflow the target.
+    //
+    // Short of the floor, evict what the filesystem lacks and one write
+    // trigger's worth more, so the next shortfall is a full trigger away
+    // rather than the very next write.
+    let short = short.saturating_sub(freed);
     let mut count = entries.len();
     let mut total = entries
         .iter()
         .fold(0, |sum: u64, e| sum.saturating_add(e.bytes));
-    if total > limits.max_bytes || count > limits.max_entries {
+    if total > limits.max_bytes || count > limits.max_entries || short > 0 {
         entries.sort_by_key(|e| e.modified); // oldest first
-        let byte_target = limits.max_bytes / 10 * 9;
+        let mut byte_target = limits.max_bytes / 10 * 9;
+        if short > 0 {
+            let give_back = short.saturating_add(limits.sweep_every());
+            byte_target = byte_target.min(total.saturating_sub(give_back));
+        }
         let count_target = limits.max_entries / 10 * 9;
         for e in &entries {
             if total <= byte_target && count <= count_target {
@@ -414,6 +480,19 @@ fn run(root: &Path, limits: &Limits, force: bool) {
         kept_bytes = total,
         "swept cache"
     );
+    if short > 0 {
+        let still_short =
+            disk::free_bytes(root).map_or(0, |free| limits.min_free_bytes.saturating_sub(free));
+        if still_short > 0 {
+            tracing::warn!(
+                target: "cache_sweep",
+                root = %root.display(),
+                still_short_bytes = still_short,
+                kept_bytes = total,
+                "the cache cannot give back enough: something else is filling the disk"
+            );
+        }
+    }
 }
 
 /// True unless this root was swept recently: within [`SWEEP_INTERVAL`] for a
@@ -576,6 +655,7 @@ mod tests {
             max_age: day(30),
             max_bytes: u64::MAX,
             max_entries: usize::MAX,
+            min_free_bytes: 0,
         }
     }
 
@@ -879,6 +959,53 @@ mod tests {
             }),
             "the entry ceiling"
         );
+    }
+
+    /// A filesystem short of its floor gets entries back past the byte
+    /// ceiling, oldest first, and is swept at once: a fresh marker that
+    /// would hold a routine sweep off for a day does not hold this one.
+    #[cfg(unix)]
+    #[test]
+    fn a_filesystem_short_of_its_floor_is_swept_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, age) in [3, 2, 1].into_iter().enumerate() {
+            write_aged(&dir.path().join(format!("e{i:02}.zst")), 10, day(age));
+        }
+        run(dir.path(), &generous(), false);
+        assert!(!due(dir.path()), "a fresh marker");
+        assert!(
+            dir.path().join("e00.zst").exists(),
+            "nothing past a ceiling"
+        );
+
+        // No filesystem has this much free: short by more than the cache holds.
+        let floor = Limits {
+            min_free_bytes: u64::MAX,
+            ..generous()
+        };
+        run(dir.path(), &floor, false);
+        for i in 0..3 {
+            assert!(!dir.path().join(format!("e{i:02}.zst")).exists());
+        }
+        assert!(
+            disk::free_bytes(dir.path()).is_some_and(|free| free > 0),
+            "free space is read where the cache is"
+        );
+    }
+
+    /// Writes between two sweeps stay under half the floor, so a cache whose
+    /// tenth of its ceiling is larger than the floor still cannot write its
+    /// way through it unseen; without a floor, a tenth of the ceiling.
+    #[test]
+    fn writes_never_reach_the_floor_between_sweeps() {
+        let limits = |min_free_bytes| Limits {
+            max_bytes: 1000,
+            min_free_bytes,
+            ..generous()
+        };
+        assert_eq!(limits(0).sweep_every(), 100);
+        assert_eq!(limits(1000).sweep_every(), 100);
+        assert_eq!(limits(120).sweep_every(), 60);
     }
 
     #[test]

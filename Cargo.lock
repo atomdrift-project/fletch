@@ -684,6 +684,7 @@ dependencies = [
  "pep440_rs",
  "reqwest",
  "roxmltree",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

@@ -154,7 +154,10 @@ exact artifact identities instead; they are not falsely presented as bijective.
 
 Fetched blobs are cached on disk and reclaimed in the background — best-effort,
 self-gated to once a day, non-blocking. Entries past a TTL or beyond the size
-ceiling (10 GiB default) are swept oldest-first.
+ceiling (8 GiB default; a server raises it with `cache_sweep::set_max_bytes`)
+are swept oldest-first. A filesystem with less than the free-space floor left
+is swept at once, whatever the daily gate says, and gets entries back past the
+ceiling until the floor is free again.
 
 On Unix the cache is readable by the owning user alone: fletch refuses to read,
 write or sweep a cache directory (or shard) owned by another user or writable by
@@ -164,8 +167,9 @@ per-user OS cache directory's ACL.
 | Variable | Default | Effect |
 |---|---|---|
 | `FLETCH_CACHE_TTL_DAYS` | `30` | Age after which cached blobs are dropped |
-| `FLETCH_CACHE_MAX_BYTES` | `10737418240` | Size ceiling before oldest entries are dropped |
+| `FLETCH_CACHE_MAX_BYTES` | `8589934592` | Size ceiling before oldest entries are dropped |
 | `FLETCH_CACHE_MAX_ENTRIES` | `262144` | Entry ceiling (a blob and its metadata count once), spread over 256 shard directories |
+| `FLETCH_CACHE_MIN_FREE_BYTES` | `17179869184` | Free space to keep on the cache's filesystem; short of it, oldest entries are dropped past the ceiling |
 
 These are read once per process.
 

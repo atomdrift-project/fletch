@@ -148,6 +148,21 @@ pub(crate) enum Distrust {
     ReadOnly(io::Error),
 }
 
+/// The bytes this user may still write on the filesystem holding `dir`, or
+/// `None` when that cannot be learned: off Unix, or when `dir` is gone.
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statvfs(dir).ok()?;
+        Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// A cache root that passed [`trust_root`], carrying the owner every
 /// directory beneath it must share.
 #[derive(Debug, Clone, Copy)]
