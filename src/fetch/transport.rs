@@ -472,7 +472,8 @@ impl HttpFetch {
     /// This client, keeping in `cache` the hosts that let a connection time
     /// out, and failing a GET to one of them without asking it again for as
     /// long as an unpinned URL's bytes are kept (12 hours). Never a host
-    /// fletch chose (see [`chosen_host`]).
+    /// fletch chose itself: a registry it names, or the public registry of a
+    /// package type.
     #[must_use]
     pub fn remembering_unanswered(self, cache: BlobCache) -> Self {
         Self {
