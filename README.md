@@ -74,8 +74,8 @@ See [SECURITY.md](SECURITY.md) for reporting and known limitations.
 - **Extension and plugin stores:** VS Code Marketplace, Open VSX, Firefox
   add-ons, Chrome Web Store, JetBrains Marketplace, WordPress, ComfyUI, Dify,
   ClawHub, Hugging Face.
-- **Sources and images:** GitHub repositories; OCI container images (Docker Hub
-  and Quay), pulled and flattened to a single rootfs tarball.
+- **Sources and images:** GitHub repositories; OCI container images (any public
+  registry), pulled and flattened to a single rootfs tarball.
 
 ## CLI
 

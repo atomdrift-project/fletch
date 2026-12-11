@@ -12,10 +12,12 @@
 //! [`Fetch`] backend — a token handshake, then manifest and blob GETs — so
 //! every request, the token realm and the blob CDN a registry redirects to
 //! included, passes the same per-hop https and SSRF floor as any other fetch.
-//! Pulls are additionally restricted to an allowlist of public registries:
-//! `repository_url` is feed-supplied data, and an image is a large, costly
-//! artifact to let a scanned file aim anywhere. For the same reason a layer
-//! naming foreign `urls` is refused.
+//! Any registry that floor admits may be pulled from — the same reach a
+//! plain URL has. `repository_url` is feed-supplied data, so the reference is
+//! parsed strictly (its host must be a DNS name) before any request, and the
+//! layer count, declared and expanded sizes and a deadline bound what one
+//! pull can cost. A layer naming foreign `urls` is refused: it would send
+//! the pull to a host the manifest, not the reference, chose.
 //!
 //! Nothing is held in memory whole: each layer is spooled to disk as it
 //! arrives and verified there, both flatten passes ([`flatten`]) decode it
