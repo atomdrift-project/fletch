@@ -623,6 +623,51 @@ impl BlobCache {
             .map(|(value, _)| value)
     }
 
+    /// Whether this cache can hold what a fetch downloads: its root exists
+    /// (created owner-only if need be), passes the trust check, and an entry
+    /// stored in it reads back intact. A fetch hands its bytes back through
+    /// the cache, so through a cache that fails this every fetch fails. What
+    /// fletch repairs on its own (a root others can read) is repaired on the
+    /// way; the error names what is left for a person.
+    ///
+    /// # Errors
+    /// When the cache is disabled, its root cannot be created or is not
+    /// trusted, or the probe entry does not read back (the reason it could
+    /// not be written is logged under the `cache` target).
+    pub fn check(&self) -> std::io::Result<()> {
+        let root = self.dir.display();
+        if !self.enabled {
+            return Err(std::io::Error::other("the blob cache is disabled"));
+        }
+        disk::create_private_dir(&self.dir).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("cannot create {root}: {error}"))
+        })?;
+        disk::trust_root(&self.dir)
+            .map_err(|why| std::io::Error::other(format!("{root} cannot be trusted: {why}")))?;
+        let locator = format!("fletch:cache-probe:{}", disk::unique_suffix());
+        let key = sha256_hex(locator.as_bytes());
+        let meta = CachedMeta {
+            fetched_at: now(),
+            ..CachedMeta::default()
+        };
+        self.put(&key, locator.as_bytes(), &meta);
+        let read = self.load(&locator);
+        if let Some(shard) = self.shard_path(&key) {
+            for name in [disk::blob_name(&key), disk::meta_name(&key)] {
+                let _ = std::fs::remove_file(shard.join(name));
+            }
+            // Only when the probe made it: a shard holding entries is kept.
+            let _ = std::fs::remove_dir(&shard);
+        }
+        if read.as_deref() == Some(locator.as_bytes()) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "an entry written to {root} does not read back"
+            )))
+        }
+    }
+
     /// Store `bytes` and `meta` for `key`. Best-effort — a write failure is
     /// logged and otherwise non-fatal (the next run re-fetches).
     pub(crate) fn put(&self, key: &str, bytes: &[u8], meta: &CachedMeta) {
@@ -1042,6 +1087,37 @@ mod tests {
         assert!(
             mtime.elapsed().unwrap() < Duration::from_secs(120),
             "the cache hit refreshed the last-access mtime"
+        );
+    }
+
+    /// A cache that holds entries passes, creating its root, and leaves no
+    /// probe behind; one that would deliver nothing says why.
+    #[test]
+    fn a_cache_check_proves_an_entry_reads_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("fletch").join("refs");
+        BlobCache::with_dir(&root)
+            .check()
+            .expect("a fresh cache is healthy");
+        let left: Vec<_> = std::fs::read_dir(&root).expect("root").flatten().collect();
+        assert!(left.is_empty(), "the probe was removed: {left:?}");
+
+        let disabled = BlobCache::disabled().check().expect_err("disabled");
+        assert!(disabled.to_string().contains("disabled"), "{disabled}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_check_refuses_a_root_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("refs");
+        std::fs::create_dir(&root).expect("mkdir");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let error = BlobCache::with_dir(&root).check().expect_err("untrusted");
+        assert!(
+            error.to_string().contains("writable by group or others"),
+            "{error}"
         );
     }
 
