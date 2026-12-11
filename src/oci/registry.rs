@@ -22,21 +22,6 @@ use crate::fetch::{Fetch, FetchError, Fetched, Request};
 /// bytes. Checked on the manifest, before any blob is requested.
 const MAX_LAYERS: usize = 256;
 
-/// Registries an `oci://` pull may talk to. The reference host comes from a
-/// purl's `repository_url` qualifier — feed-supplied data — so only
-/// well-known public registries are reachable. Extend deliberately, never
-/// dynamically.
-const ALLOWED_REGISTRIES: &[&str] = &[
-    "docker.io",
-    "index.docker.io",
-    "registry-1.docker.io",
-    "ghcr.io",
-    "quay.io",
-    "gcr.io",
-    "registry.k8s.io",
-    "public.ecr.aws",
-];
-
 /// Docker Hub's API host, which its other spellings stand for.
 const DOCKER_HUB: &str = "registry-1.docker.io";
 
@@ -162,8 +147,10 @@ impl ImageRef {
     /// Parse `[host/]repository[:tag][@digest]` strictly — every part is
     /// interpolated into a registry URL, so anything outside the distribution
     /// spec's grammar is refused rather than escaped. A host-less name is on
-    /// Docker Hub, and a single-segment one under `library/`. The registry
-    /// must be on [`ALLOWED_REGISTRIES`].
+    /// Docker Hub, and a single-segment one under `library/`. Any registry
+    /// whose host is a DNS name is accepted ([`registry_host`]); which hosts
+    /// are reachable at all is the backend's SSRF floor to decide, as for
+    /// any other fetch.
     fn parse(reference: &str) -> Result<Self, FetchError> {
         let (rest, digest) = match reference.split_once('@') {
             Some((rest, digest)) => (rest, Some(digest)),
@@ -181,15 +168,9 @@ impl ImageRef {
             }
             _ => ("docker.io", name),
         };
-        // Host names are case-insensitive and 443 is https's own port, so
-        // `GHCR.IO:443` is ghcr.io; anything else must match exactly.
-        let host = host.to_ascii_lowercase();
-        let host = host.strip_suffix(":443").unwrap_or(&host);
-        if !ALLOWED_REGISTRIES.contains(&host) {
-            return Err(FetchError::Refused(format!(
-                "registry {host:?} not in the public allowlist"
-            )));
-        }
+        let host = registry_host(host)
+            .ok_or_else(|| FetchError::Refused(format!("bad registry host {host:?}")))?;
+        let host = host.as_str();
         let docker_hub = matches!(host, "docker.io" | "index.docker.io" | DOCKER_HUB);
         let repository = if docker_hub && !repository.contains('/') {
             format!("library/{repository}")
@@ -210,6 +191,40 @@ impl ImageRef {
             reference: digest.or(tag).unwrap_or("latest").to_string(),
         })
     }
+}
+
+/// A reference's registry host, normalized — host names are case-insensitive
+/// and 443 is https's own port, so `GHCR.IO:443` is `ghcr.io` — or `None`
+/// unless it is a DNS name of two or more labels with an optional port. The
+/// host comes from feed-supplied data and is interpolated into every request
+/// URL, so no userinfo, path, query or other URL syntax may ride along; and
+/// an IP literal or single-label name (`localhost`) is no public registry.
+fn registry_host(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix(":443").unwrap_or(&host);
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    // Digits only (u16's parser would take a leading '+'), and a real port.
+    if port.is_some_and(|p| {
+        !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(1..))
+    }) {
+        return None;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    let label_ok = |l: &&str| {
+        let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        l.len() <= 63
+            && l.bytes().next().is_some_and(alnum)
+            && l.bytes().last().is_some_and(alnum)
+            && l.bytes().all(|b| alnum(b) || b == b'-')
+    };
+    let ip_literal = labels
+        .last()
+        .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()));
+    (name.len() <= 253 && labels.len() >= 2 && labels.iter().all(label_ok) && !ip_literal)
+        .then(|| host.to_string())
 }
 
 /// A repository path: `/`-separated lowercase components, each starting and
@@ -734,8 +749,8 @@ mod tests {
         assert!(vet_layers(&[desc(40), desc(40), desc(40)], 100).is_err());
         assert!(vet_layers(&[desc(u64::MAX), desc(1)], 100).is_err());
         assert!(vet_layers(&[], 100).is_err());
-        // A foreign url is a fetch from any host, outside the registry
-        // allowlist.
+        // A foreign url is a fetch from any host the manifest names, not
+        // the registry the reference chose.
         let foreign = Descriptor {
             urls: Some(vec!["https://169.254.169.254/latest".into()]),
             ..desc(1)
@@ -789,23 +804,81 @@ mod tests {
     }
 
     #[test]
-    fn disallowed_registry_is_refused() {
+    fn any_registry_is_pulled_from() {
+        // No allowlist: the puller asks whatever registry the reference
+        // names, and reachability is the backend's SSRF floor to decide.
         let registry = FakeRegistry::default();
         let dir = tempfile::tempdir().unwrap();
         let out = BlobCache::with_dir(dir.path()).spool("abcd");
-        let Err(err) = pull(
-            "internal.corp:5000/secret/image:latest",
+        let _ = pull(
+            "registry.example.com:5000/team/app:latest",
             &registry,
             &out,
             100,
-        ) else {
-            panic!("pull of a non-allowlisted registry must fail");
-        };
-        assert!(
-            matches!(&err, FetchError::Refused(why) if why.contains("not in the public allowlist")),
-            "{err}"
         );
+        let requests = registry.requests();
+        assert!(
+            requests.first().is_some_and(|(url, ..)| url
+                .starts_with("https://registry.example.com:5000/v2/team/app/manifests/")),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_registry_host_is_refused_before_any_request() {
+        let registry = FakeRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let out = BlobCache::with_dir(dir.path()).spool("abcd");
+        for reference in [
+            "localhost:5000/team/app",
+            "10.0.0.1:5000/team/app",
+            "registry.example.com:0/team/app",
+            "registry..example.com/team/app",
+        ] {
+            let Err(err) = pull(reference, &registry, &out, 100) else {
+                panic!("{reference:?} must be refused");
+            };
+            assert!(
+                matches!(&err, FetchError::Refused(why) if why.contains("bad registry host")),
+                "{reference:?}: {err}"
+            );
+        }
         assert!(registry.requests().is_empty(), "refused before any request");
+    }
+
+    #[test]
+    fn registry_hosts_normalize_and_refuse() {
+        assert_eq!(
+            registry_host("Registry.Example.com:443").as_deref(),
+            Some("registry.example.com")
+        );
+        assert_eq!(
+            registry_host("registry.example.com:5000").as_deref(),
+            Some("registry.example.com:5000")
+        );
+        for bad in [
+            "",
+            "localhost",
+            "registry",
+            "*.example.com",
+            "registry..example.com",
+            "-registry.example.com",
+            "registry.example.com-",
+            "registry.example.com:",
+            "registry.example.com:0",
+            "registry.example.com:+5",
+            "registry.example.com:65536",
+            "registry.example.com:5000:1",
+            "10.0.0.1",
+            "[::1]",
+            "user:pw@registry.example.com",
+            "registry.example.com\\x",
+            "registry.example.com?x",
+            "registry.example.com#x",
+            "registry_x.example.com",
+        ] {
+            assert_eq!(registry_host(bad), None, "{bad:?} must be refused");
+        }
     }
 
     #[test]
@@ -832,6 +905,11 @@ mod tests {
             Ok(("ghcr.io".into(), "owner/img".into(), "latest".into())),
             "a registry's case and https's own port are spelling, not identity"
         );
+        assert_eq!(
+            parse("ghcr.io:444/owner/img"),
+            Ok(("ghcr.io:444".into(), "owner/img".into(), "latest".into())),
+            "another port is another server, kept as named"
+        );
         let digest = format!("sha256:{}", "a".repeat(64));
         assert_eq!(
             parse(&format!("ghcr.io/owner/img:v1@{digest}")),
@@ -847,7 +925,9 @@ mod tests {
             "ghcr.io/owner/img#x",
             "ghcr.io/owner/img%2F..",
             "ghcr.io/owner/img@md5:00",
-            "ghcr.io:444/owner/img", // another port is another server
+            "localhost/owner/img", // no public registry
+            "gh\\cr.io/owner/img", // URL syntax in the host
+            "ghcr.io:+443/owner/img",
         ] {
             assert!(ImageRef::parse(bad).is_err(), "{bad:?} must be refused");
         }

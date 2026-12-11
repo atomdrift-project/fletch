@@ -282,11 +282,11 @@ pub trait Fetch: Sync {
 
     /// Whether an `oci://` target may be pulled. The OCI distribution protocol
     /// (token + manifest + blob rounds) runs through this backend like any
-    /// other request, but a pull is many requests to a few public registries,
+    /// other request, but a pull is many requests to a registry,
     /// so a backend that exists to refuse or replay traffic (the `purl` probe,
     /// test fixtures) opts out of it wholesale. Default `false`: only the
     /// backend that owns real network policy ([`HttpFetch`]) opts in, and the
-    /// puller's public-registry allowlist applies on top of its SSRF guard.
+    /// SSRF guard decides which registries are reachable.
     fn allows_oci(&self) -> bool {
         false
     }
@@ -796,7 +796,7 @@ impl Fetch for HttpFetch {
 
     // The real-network backend is the one place container pulls are welcome:
     // every pull request still passes guard_host and SafeResolver here, and
-    // the puller's public-registry allowlist narrows it further.
+    // which registries a pull can reach is exactly what they admit.
     fn allows_oci(&self) -> bool {
         true
     }

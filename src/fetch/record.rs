@@ -407,10 +407,11 @@ fn fetch_and_record(
 /// one request, so an `oci://` target goes to the puller, which streams the
 /// flattened image into the same spool — only when the backend consents
 /// ([`Fetch::allows_oci`]), so a refusing or replaying backend keeps its
-/// no-network guarantee. The puller enforces its own public-registry allowlist
-/// on top of the backend's SSRF guard. The recorded `docker-content-digest`
-/// header carries the image's content-addressed identity, stable across
-/// producers where the flattened export bytes are not.
+/// no-network guarantee. The puller parses the reference strictly, and the
+/// backend's SSRF guard decides which registries it reaches. The recorded
+/// `docker-content-digest` header carries the image's content-addressed
+/// identity, stable across producers where the flattened export bytes are
+/// not.
 ///
 /// Artifact downloads never carry the GitHub token: their URLs come from a
 /// scanned file or a registry response, and the transport grants the token
