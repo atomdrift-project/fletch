@@ -28,9 +28,12 @@ pub(super) fn url_locator(url: &str) -> RefLocator {
 
 /// Each `http`/`https` URL embedded in a string, its scheme matched
 /// case-insensitively as curl and wget accept it. A URL runs until the first
-/// character that cannot appear in one unquoted in a shell command. Each step
-/// only moves forward through the text, so a scan costs time linear in its
-/// length.
+/// character that cannot appear in one unquoted in a shell command, or that
+/// cannot appear in one at all: a control character or U+FFFD, which is a
+/// decoded string's mark for bytes that were not text. Without that stop, a
+/// URL in binary data (a protobuf field in a page's base64 blob) ran on into
+/// the fields after it. Each step only moves forward through the text, so a
+/// scan costs time linear in its length.
 pub(super) fn extract_urls(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
@@ -54,6 +57,7 @@ pub(super) fn extract_urls(text: &str) -> impl Iterator<Item = &str> {
             let end = cand
                 .find(|c: char| {
                     c.is_whitespace()
+                        || c.is_control()
                         || matches!(
                             c,
                             '"' | '\''
@@ -75,6 +79,7 @@ pub(super) fn extract_urls(text: &str) -> impl Iterator<Item = &str> {
                                 | '\u{00bb}'
                                 | '\u{2039}'
                                 | '\u{203a}'
+                                | char::REPLACEMENT_CHARACTER
                         )
                 })
                 .unwrap_or(cand.len());
@@ -904,6 +909,25 @@ xinput test device
         ] {
             assert_eq!(extract_urls(whole).collect::<Vec<_>>(), [whole]);
         }
+    }
+
+    /// Dropbox's rate-limit page echoes the requested URL inside protobuf
+    /// fields of a base64 blob. Decoded, a field's URL is followed by binary
+    /// bytes (U+FFFD and control characters) and then, often, the next field's
+    /// copy of the same URL. Read as one URL, that fetched a page echoing a
+    /// longer URL, every pass a new page: 600,000 of them by 2026-12-11.
+    #[test]
+    fn binary_bytes_end_a_url() {
+        let decoded = "\u{1a}\u{fffd}&https://www.dropbox.com/s/x/SSLLibrary.dll?dl=1\u{fffd}\u{1}\u{1}\u{fffd}\u{2}:J\
+            R\u{fffd}&https://www.dropbox.com/s/x/SSLLibrary.dll?dl=1\u{12}\u{6}https://cfl.example/a.js\u{7f}x";
+        assert_eq!(
+            extract_urls(decoded).collect::<Vec<_>>(),
+            [
+                "https://www.dropbox.com/s/x/SSLLibrary.dll?dl=1",
+                "https://www.dropbox.com/s/x/SSLLibrary.dll?dl=1",
+                "https://cfl.example/a.js",
+            ]
+        );
     }
 
     /// Only the *trailing* run goes: a yarn `resolved` fragment carries the
