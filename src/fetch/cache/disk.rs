@@ -23,6 +23,11 @@
 //! them plant entries that would be served as fetched bytes, or swap an entry
 //! for a symlink between the sweep listing and deleting it.
 //!
+//! The way to the root is held to a looser rule, [`hold_path`]: no other user
+//! may be able to redirect it. Each step belongs to this user or the
+//! superuser, and a directory there that others can write is sticky (`/tmp`),
+//! or writable only by this process's group or the superuser's.
+//!
 //! Ownership and modes are Unix concepts: on other platforms these checks
 //! reduce to "is a directory", and the cache relies on the platform's
 //! per-user cache location for its privacy.
@@ -146,6 +151,17 @@ pub(crate) enum Distrust {
     /// This user cannot write in it.
     #[error("not writable: {0}")]
     ReadOnly(io::Error),
+    /// A step on the way to it that another user could change.
+    #[error(
+        "reached through {}, which another user can change (owner {uid}:{gid}, mode {mode:o})",
+        path.display()
+    )]
+    Redirectable {
+        path: PathBuf,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
 }
 
 /// The bytes this user may still write on the filesystem holding `dir`, or
@@ -226,8 +242,8 @@ impl Trusted {
 
 /// Hold the way to `root` to the rule that no other user can redirect it:
 /// every directory on it, and every symlink followed, must belong to `uid`
-/// or to the superuser, and a directory others can write must be sticky
-/// (`/tmp`), so they cannot rename what is in it.
+/// or to the superuser, and no one else may be able to rename what is in a
+/// directory there (see [`others_can_rename`]).
 ///
 /// Without this a root's own trust says nothing. Another user who can write
 /// along the way — a cache under a shared `/tmp`, or an `XDG_CACHE_HOME`
@@ -263,13 +279,18 @@ fn hold_path(root: &Path, uid: u32) -> Result<(), Distrust> {
     );
     let mut at = PathBuf::from("/");
     let mut links = 0;
+    let gid = rustix::process::getegid().as_raw();
     let check = |path: &Path| -> Result<fs::Metadata, Distrust> {
         let meta = fs::symlink_metadata(path).map_err(Distrust::Unreadable)?;
-        if meta.uid() != uid && meta.uid() != 0 {
-            return Err(Distrust::ForeignOwner);
-        }
-        if meta.is_dir() && meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
-            return Err(Distrust::Writable);
+        if (meta.uid() != uid && meta.uid() != 0)
+            || (meta.is_dir() && others_can_rename(meta.mode(), meta.gid(), gid))
+        {
+            return Err(Distrust::Redirectable {
+                path: path.to_owned(),
+                uid: meta.uid(),
+                gid: meta.gid(),
+                mode: meta.mode() & 0o7777,
+            });
         }
         Ok(meta)
     };
@@ -298,6 +319,17 @@ fn hold_path(root: &Path, uid: u32) -> Result<(), Distrust> {
         }
     }
     Ok(())
+}
+
+/// Whether a user other than this one or the superuser can rename entries in
+/// a directory of `mode` and group `gid`, for a process in group `own_gid`.
+/// The sticky bit (`/tmp`) stops anyone renaming what they do not own. Group
+/// write is trusted for this process's own group and the superuser's
+/// (`root`, `wheel`): an administrator grants membership of either, and a
+/// member of the superuser's could change the path anyway.
+#[cfg(unix)]
+fn others_can_rename(mode: u32, gid: u32, own_gid: u32) -> bool {
+    mode & 0o1000 == 0 && (mode & 0o002 != 0 || (mode & 0o020 != 0 && gid != own_gid && gid != 0))
 }
 
 /// The trust rule for one directory whose metadata is `meta`.
@@ -562,7 +594,12 @@ mod tests {
         set(&root, 0o755);
 
         set(&shared, 0o777);
-        assert!(matches!(trust_root(&root), Err(Distrust::Writable)));
+        let refused = trust_root(&root).expect_err("a world-writable parent");
+        assert!(
+            matches!(&refused, Distrust::Redirectable { path, .. } if path.ends_with("shared")),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("mode 777"), "{refused}");
         assert_eq!(mode(&root), 0o755, "a refused root is not touched");
 
         set(&shared, 0o1777);
@@ -571,6 +608,53 @@ mod tests {
             "a sticky /tmp-like parent is fine"
         );
         set(&shared, 0o700);
+    }
+
+    /// A parent only this process's group can write is trusted: membership is
+    /// an administrator's grant. Writing the root itself stays refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_writable_by_this_group_is_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let root = shared.join("refs");
+        fs::create_dir_all(&root).unwrap();
+        set(&root, 0o700);
+        // BSD gives a new directory its parent's group, not this process's.
+        let own = rustix::process::getegid().as_raw();
+        std::os::unix::fs::chown(&shared, None, Some(own)).unwrap();
+
+        set(&shared, 0o770);
+        assert!(trust_root(&root).is_ok(), "this group's parent is fine");
+        set(&root, 0o770);
+        assert!(matches!(trust_root(&root), Err(Distrust::Writable)));
+        set(&shared, 0o700);
+    }
+
+    /// Group write on the way is trusted for this process's group and the
+    /// superuser's, never for any other; world write needs the sticky bit.
+    #[cfg(unix)]
+    #[test]
+    fn who_else_can_rename() {
+        let own = 1000;
+        for (mode, gid, others) in [
+            (0o755, 50, false),
+            (0o775, own, false),
+            (0o775, 0, false), // a root-owned `/` left group-writable
+            (0o775, 50, true),
+            (0o777, own, true),
+            (0o777, 0, true),
+            (0o1777, 50, false), // `/tmp`
+            (0o1775, 50, false),
+        ] {
+            assert_eq!(
+                others_can_rename(0o40000 | mode, gid, own),
+                others,
+                "mode {mode:o}, group {gid}"
+            );
+        }
     }
 
     /// Every directory and symlink on the way to a root must be this user's
@@ -590,7 +674,10 @@ mod tests {
         // As the superuser everything on the way is trusted, as it should be.
         if uid != 0 {
             assert!(
-                matches!(hold_path(&link, uid + 1), Err(Distrust::ForeignOwner)),
+                matches!(
+                    hold_path(&link, uid + 1),
+                    Err(Distrust::Redirectable { .. })
+                ),
                 "the same path, judged for another user"
             );
         }

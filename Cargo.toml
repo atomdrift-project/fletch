@@ -94,10 +94,11 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"], optional = true }
 
 # The free space of the filesystem a blob cache is on, so a sweep can give
-# disk back before it fills: std cannot ask, and this crate forbids the
-# unsafe code libc's statvfs needs.
+# disk back before it fills, and this process's group, which the cache's
+# trust rule allows on the way to it: std cannot ask, and this crate forbids
+# the unsafe code libc's statvfs and getegid need.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
 
 [features]
 # The `fletch` command-line binary: `cargo install --features cli`.
