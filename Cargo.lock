@@ -568,7 +568,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#88fb97dcb4ba833e0a0f2a6aa71a6bab2c4508f0"
+source = "git+https://github.com/atomdrift-project/filefacts.git#fdb946c28684f341fd6fb806c753da356c234523"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -2115,7 +2115,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/stng.git#61111a6f2c8c43424393a34a0729273403824d7e"
+source = "git+https://github.com/atomdrift-project/stng.git#2b51c217920616701e6b0f4e600099b7ed36419c"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -2530,7 +2530,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#88fb97dcb4ba833e0a0f2a6aa71a6bab2c4508f0"
+source = "git+https://github.com/atomdrift-project/filefacts.git#fdb946c28684f341fd6fb806c753da356c234523"
 dependencies = [
  "cc",
  "tree-sitter-language",
