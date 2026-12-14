@@ -129,9 +129,9 @@ pub struct FetchRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_offset: Option<u64>,
     /// The binding class of the declaring reference — how strongly the source
-    /// is tied to this content: a `dependency` declared in a manifest or
-    /// lockfile, a package named by an install `command`, or a raw
-    /// `url_fetch`. This is the trust statement a consumer groups by; a pinned
+    /// is tied to this content: a `dep` declared in a manifest or
+    /// lockfile, a package named by an install `cmd`, or a raw
+    /// `url` fetch. This is the trust statement a consumer groups by; a pinned
     /// lockfile entry and a curl in a postinstall hook are different claims.
     /// `undefined` when the record was built without a reference, and omitted
     /// from the wire then.

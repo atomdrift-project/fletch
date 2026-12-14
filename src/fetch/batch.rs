@@ -567,7 +567,7 @@ mod tests {
             .expect("raw URL edge");
         assert_eq!(url_rec.kind, RefKind::UrlFetch);
         let json = serde_json::to_value(url_rec).expect("serialize edge");
-        assert_eq!(json["kind"], serde_json::json!("url_fetch"));
+        assert_eq!(json["kind"], serde_json::json!("url"));
 
         // A budget of one live fetch over a *cold* cache: exactly one ref is
         // fetched and the other is recorded as `BudgetExceeded`, never dropped.
