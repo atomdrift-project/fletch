@@ -80,7 +80,7 @@ dirs = "6"
 # `rt` backs `spawn_blocking` in the SSRF resolver: getaddrinfo blocks, so
 # it runs off reqwest's runtime thread.
 tokio = { version = "1.54.2", features = ["rt"] }
-tar = "0.4.46"
+tar = "0.4.47"
 xz2 = "0.1.7"
 pep440_rs = "0.7.3"
 node-semver = "2.2.0"
