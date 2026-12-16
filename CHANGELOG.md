@@ -2,6 +2,19 @@
 
 All notable changes to fletch. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.3.0 (2026-12-16)
+
+### Features
+
+- Sweep the cache immediately when free space falls below `FLETCH_CACHE_MIN_FREE_BYTES`; the default ceiling drops to 8 GiB.
+- Add `cache_sweep::set_max_bytes` so long-lived servers can raise the blob cache ceiling programmatically.
+- Pull container images from any public registry the SSRF guard admits, dropping the hardcoded registry allowlist.
+- Extract protocol-less `curl`, wget and PowerShell download URLs from plain text, Modelfiles and chat templates.
+
+### Fixes
+
+- Stop URL scanning at control bytes and `U+FFFD`, ending infinite bogus fetches from binary protobuf rate-limit pages.
+
 ## 3.2.0 (2026-12-08)
 
 ### Features
