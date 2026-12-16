@@ -94,7 +94,7 @@ pub(super) fn execution_call(lang: Lang, callee: &str) -> bool {
                 || (module.is_empty() && JS_BARE_EXEC.contains(&method));
             known && JS_EXEC_METHODS.contains(&method)
         }
-        Lang::Shell | Lang::Dockerfile | Lang::PowerShell => false,
+        Lang::Shell | Lang::Dockerfile | Lang::PowerShell | Lang::Text => false,
     }
 }
 
@@ -106,7 +106,7 @@ fn installation_call(lang: Lang, callee: &str) -> bool {
             callee,
             "npm.install" | "npm().install" | "bun.add" | "yarn.add" | "pnpm.add"
         ),
-        Lang::Shell | Lang::Dockerfile | Lang::PowerShell => false,
+        Lang::Shell | Lang::Dockerfile | Lang::PowerShell | Lang::Text => false,
     }
 }
 

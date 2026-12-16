@@ -88,6 +88,7 @@ enum Lang {
     JavaScript,
     Python,
     PowerShell,
+    Text,
 }
 
 impl Lang {
@@ -99,6 +100,7 @@ impl Lang {
             Self::JavaScript => "javascript",
             Self::Python => "python",
             Self::PowerShell => "powershell",
+            Self::Text => "text",
         }
     }
 }
@@ -170,6 +172,9 @@ pub fn references(parsed: &ParsedFile<'_>) -> Discovery {
         }
         FileType::Text | FileType::Unknown => {
             shell_vars::scan_embedded_or_crontab(parsed, &mut found);
+            if let Some(text) = found.text() {
+                urls::bare_fetch_urls(text, Lang::Text, &mut found);
+            }
         }
         _ => {}
     }
