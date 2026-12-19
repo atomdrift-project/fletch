@@ -340,13 +340,15 @@ fn vscode(
     net: &dyn Fetch,
     cache: &BlobCache,
 ) -> Result<(Option<String>, String), ResolveError> {
-    if c.purl()
-        .qualifier("repository_url")
-        .is_some_and(|url| url_host_is(url, "open-vsx.org"))
-    {
-        return unrefined(resolve_openvsx(c, net, cache));
+    match c.purl().qualifier("repository_url") {
+        Some(url) if url_host_is(url, "open-vsx.org") => unrefined(resolve_openvsx(c, net, cache)),
+        // Another marketplace (Cursor's) can serve its own build of a version:
+        // Microsoft's bytes are no answer for it.
+        Some(url) if !url_host_is(url, "marketplace.visualstudio.com") => {
+            Err(Unresolved::Unsupported.into())
+        }
+        _ => unrefined(resolve_vscode(c, net, cache)),
     }
-    unrefined(resolve_vscode(c, net, cache))
 }
 
 /// The AUR serves one artifact per package: the current PKGBUILD-tree

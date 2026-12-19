@@ -94,9 +94,18 @@ const LOWER_PATH: TypeRules = TypeRules {
 /// and fetched like any other. `terraform` has no spec definition: it is a
 /// registry.terraform.io provider address, `pkg:terraform/<namespace>/<type>`,
 /// resolved case-insensitively.
+///
+/// Every store forager collects from has a type here, so a package is named
+/// alike by forager, hopper (`pkgparse`, this table's twin), fletch and scan.
+/// Where the spec registers none, the name is its candidate (`chocolatey`,
+/// `ebuild`, `nix`, `winget`) or proposal (`powershell`), and else the store's
+/// own (`edge-extension`, after `chrome-extension`).
 static TYPES: &[(&str, TypeRules)] = &[
     ("alpm", DISTRO),
     ("apk", DISTRO),
+    ("appflare", BASE),
+    ("aqua", REQUIRED),
+    ("asdf", BASE),
     (
         "bazel",
         TypeRules {
@@ -127,6 +136,7 @@ static TYPES: &[(&str, TypeRules)] = &[
         },
     ),
     ("cargo", PROHIBITED),
+    ("chocolatey", BASE),
     (
         "chrome-extension",
         TypeRules {
@@ -180,6 +190,14 @@ static TYPES: &[(&str, TypeRules)] = &[
     ("deb", DISTRO),
     ("dify", BASE),
     ("docker", BASE),
+    ("ebuild", REQUIRED),
+    (
+        "edge-extension",
+        TypeRules {
+            name_case: Case::Lower,
+            ..PROHIBITED
+        },
+    ),
     ("firefox", BASE),
     ("freebsd", BASE),
     (
@@ -232,6 +250,8 @@ static TYPES: &[(&str, TypeRules)] = &[
             ..LOWER_PATH
         },
     ),
+    ("macports", BASE),
+    ("macupdate", BASE),
     (
         "maven",
         TypeRules {
@@ -248,6 +268,7 @@ static TYPES: &[(&str, TypeRules)] = &[
         },
     ),
     ("netbsd", BASE),
+    ("nix", BASE),
     ("npm", BASE),
     ("nuget", PROHIBITED),
     (
@@ -260,6 +281,7 @@ static TYPES: &[(&str, TypeRules)] = &[
             ..PROHIBITED
         },
     ),
+    ("ollama", REQUIRED),
     ("opam", PROHIBITED),
     ("openbsd", BASE),
     (
@@ -271,6 +293,8 @@ static TYPES: &[(&str, TypeRules)] = &[
             ..PROHIBITED
         },
     ),
+    ("portableapps", BASE),
+    ("powershell", BASE),
     (
         "pub",
         TypeRules {
@@ -302,7 +326,15 @@ static TYPES: &[(&str, TypeRules)] = &[
             ..DISTRO
         },
     ),
+    ("scoop", BASE),
     ("snap", BASE),
+    (
+        "spack",
+        TypeRules {
+            qualifiers: &["daghash"],
+            ..REQUIRED
+        },
+    ),
     (
         "swid",
         TypeRules {
@@ -343,6 +375,7 @@ static TYPES: &[(&str, TypeRules)] = &[
             ..LOWER_PATH
         },
     ),
+    ("winget", BASE),
     ("wordpress", BASE),
     (
         "yocto",
@@ -385,11 +418,16 @@ pub(super) fn selects_artifact(typ: &str, key: &str) -> bool {
 /// The origin [`fold_legacy`] gives `pkg:openvsx`.
 const OPEN_VSX: &str = "https://open-vsx.org";
 
+/// The origin [`fold_legacy`] gives `pkg:cursor`.
+const CURSOR: &str = "https://marketplace.cursorapi.com";
+
 /// The host of the Arch User Repository, which is its own alpm namespace.
 const AUR_HOST: &str = "aur.archlinux.org";
 
 /// Fold the non-spec spellings [`normalize`](super::normalize) accepts onto
-/// spec form. Runs before [`apply`], so the result is then held to the spec
+/// spec form: the names a store goes by elsewhere, among them hopper's and
+/// forager's own and those Syft writes (`portage`, `wordpress-plugin`).
+/// Hopper's `pkgparse.typeAliases` is its twin. Runs before [`apply`], so the result is then held to the spec
 /// type's rules.
 pub(super) fn fold_legacy(purl: &mut Purl) {
     let alias = match purl.typ.as_str() {
@@ -405,7 +443,30 @@ pub(super) fn fold_legacy(purl: &mut Purl) {
                 .or_insert_with(|| OPEN_VSX.to_owned());
             Some("vscode-extension")
         }
+        "cursor" => {
+            purl.qualifiers
+                .entry("repository_url".to_owned())
+                .or_insert_with(|| CURSOR.to_owned());
+            Some("vscode-extension")
+        }
+        // A cask may share a formula's name; its tap tells the two apart.
+        "homebrew-cask" | "cask" => {
+            purl.namespace = vec!["homebrew".to_owned(), "cask".to_owned()];
+            Some("brew")
+        }
         "homebrew" => Some("brew"),
+        "choco" => Some("chocolatey"),
+        "crates" => Some("cargo"),
+        "edge" => Some("edge-extension"),
+        "firefox-addon" | "mozilla" => Some("firefox"),
+        "gentoo" | "portage" => Some("ebuild"),
+        "go" => Some("golang"),
+        "nixpkgs" => Some("nix"),
+        "packagist" => Some("composer"),
+        "pip" => Some("pypi"),
+        "powershellgallery" | "psgallery" => Some("powershell"),
+        "rubygems" => Some("gem"),
+        "wordpress-plugin" => Some("wordpress"),
         other => distro_vendor(other).map(|(spec, vendor)| {
             purl.namespace = vec![vendor.to_owned()];
             spec
@@ -414,6 +475,29 @@ pub(super) fn fold_legacy(purl: &mut Purl) {
     if let Some(alias) = alias {
         tracing::debug!(from = %purl.typ, to = alias, "folded a non-spec PURL type");
         alias.clone_into(&mut purl.typ);
+    }
+
+    // An OpenBSD package file's name holds its version, which by
+    // packages-specs(7) starts at the first digit after a hyphen: no package is
+    // named `curl-8.10.1`. The rest, flavors included, is the version, unless
+    // the PURL gives its own. A port (`devel/libsigc++-2`) is no package file.
+    if purl.typ == "openbsd"
+        && purl.namespace.is_empty()
+        && let Some(hyphen) = purl
+            .name
+            .as_bytes()
+            .windows(2)
+            .skip(1)
+            .position(|pair| pair[0] == b'-' && pair[1].is_ascii_digit())
+            .map(|found| found + 1)
+    {
+        let version = purl.name.split_off(hyphen).split_off(1);
+        purl.version.get_or_insert(version);
+    }
+
+    // Clojars writes a library whose group is its own name once: `ring`.
+    if purl.typ == "clojars" && purl.namespace == [purl.name.as_str()] {
+        purl.namespace.clear();
     }
 
     if purl.typ == "alpm"

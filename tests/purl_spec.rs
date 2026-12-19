@@ -99,10 +99,16 @@ fn every_parse_vector_matches_purl_spec() {
             continue;
         }
         let expected = &case["expected_output"];
-        let expected_qualifiers = expected
-            .get("qualifiers")
-            .filter(|value| !value.is_null())
-            .cloned();
+        // A null qualifier is one the input does not have.
+        let expected_qualifiers = expected["qualifiers"]
+            .as_object()
+            .map(|qualifiers| {
+                let mut qualifiers = qualifiers.clone();
+                qualifiers.retain(|_, value| !value.is_null());
+                qualifiers
+            })
+            .filter(|qualifiers| !qualifiers.is_empty())
+            .map(serde_json::Value::Object);
         let joined = |segments: &[String]| (!segments.is_empty()).then(|| segments.join("/"));
         match actual {
             Ok(actual)

@@ -483,10 +483,21 @@ pub(crate) fn encode_component(value: &str) -> String {
 /// Beyond the purl-spec it folds these spellings onto spec form:
 /// - `pkg:chrome` → `chrome-extension`; `pkg:vscode` → `vscode-extension`;
 ///   `pkg:openvsx` → `vscode-extension` with
-///   `repository_url=https://open-vsx.org`; `pkg:homebrew` → `brew`.
+///   `repository_url=https://open-vsx.org`, and `pkg:cursor` with Cursor's.
+/// - `pkg:homebrew` → `brew`; `pkg:homebrew-cask`/`cask` →
+///   `brew/homebrew/cask/<name>`, the cask's tap.
+/// - Other names for a store: `nixpkgs` → `nix`; `gentoo`/`portage` →
+///   `ebuild`; `powershellgallery`/`psgallery` → `powershell`; `choco` →
+///   `chocolatey`; `edge` → `edge-extension`; `mozilla`/`firefox-addon` →
+///   `firefox`; `wordpress-plugin` → `wordpress`; `go` → `golang`; `pip` →
+///   `pypi`; `rubygems` → `gem`; `crates` → `cargo`; `packagist` → `composer`.
 /// - The bare distro types `pkg:debian`/`ubuntu`/`fedora`/`opensuse`/
 ///   `rpmfusion`/`arch`/`aur`/`alpine`/`wolfi` → `deb`/`rpm`/`alpm`/`apk`
 ///   with the distro as namespace.
+/// - An OpenBSD package file's name → its name and version
+///   (`pkg:openbsd/curl-8.10.1` → `pkg:openbsd/curl@8.10.1`).
+/// - A Clojars library in the group of its own name → the name alone
+///   (`pkg:clojars/ring/ring` → `pkg:clojars/ring`).
 /// - An alpm PURL whose `repository_url` is hosted on `aur.archlinux.org` →
 ///   `pkg:alpm/aur/<name>`, that qualifier dropped.
 /// - A deb/rpm/apk/alpm PURL with no namespace recovers it from a `distro`
