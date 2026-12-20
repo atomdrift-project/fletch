@@ -99,6 +99,10 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// this lasts.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// A transient server error slower than this is not retried: a gateway that
+/// waited this long on its backend before giving up will wait as long again.
+const SLOW_FAILURE: Duration = Duration::from_secs(10);
+
 /// What a [`Request`] does: a GET, which follows redirects, or a POST of a
 /// body, which does not (a redirected query endpoint is an error, not a silent
 /// re-POST to another host).
@@ -556,6 +560,7 @@ impl HttpFetch {
                 );
                 return Err(FetchError::Timeout);
             }
+            let sent = Instant::now();
             let resp = retry_get_send(
                 deadline,
                 || {
@@ -593,7 +598,8 @@ impl HttpFetch {
                 std::thread::sleep,
             )?;
             let status = resp.status();
-            if self.wait_out(&host, &key, &resp, &mut waits, deadline, true)? {
+            let quick = sent.elapsed() < SLOW_FAILURE;
+            if self.wait_out(&host, &key, &resp, &mut waits, deadline, quick)? {
                 continue;
             }
             if status.is_redirection() {
