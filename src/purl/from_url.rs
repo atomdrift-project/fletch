@@ -54,6 +54,32 @@ impl Purl {
             _ => None,
         }
     }
+
+    /// The GitHub release that published the asset at `url`, or `None` when
+    /// `url` is not `github.com/{owner}/{repo}/releases/download/{tag}/{file}`.
+    ///
+    /// For recording what an asset belongs to, never for fetching it, and so
+    /// apart from [`Purl::from_url`]: a fetch of `pkg:github/owner/repo@tag`
+    /// downloads the source archive.
+    #[must_use]
+    pub fn from_release_url(url: &str) -> Option<Self> {
+        let url = Url::parse(url).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.host_str() != Some("github.com")
+        {
+            return None;
+        }
+        let segments: Vec<&str> = url.path_segments()?.collect();
+        let [owner, repo, "releases", "download", tag, file] = segments.as_slice() else {
+            return None;
+        };
+        if [owner, repo, tag, file].iter().any(|part| part.is_empty()) {
+            return None;
+        }
+        purl("github", &format!("{owner}/{repo}"), tag, &[])
+    }
 }
 
 /// The canonical PURL a registry artifact URL downloads: the string form of
@@ -254,15 +280,20 @@ fn maven(path: &str) -> Option<Purl> {
     purl("maven", &coordinate, version, &qualifiers)
 }
 
-/// GitHub source archive: `{owner}/{repo}/{tar.gz|zip}/{ref}`.
+/// GitHub source archive: `{owner}/{repo}/{tar.gz|zip}/{ref}`, the ref short
+/// or in full (`refs/heads/main`, `refs/tags/v1`). Only a full ref may hold a
+/// `/` of its own.
 fn github(path: &str) -> Option<Purl> {
-    let segments: Vec<&str> = path.split('/').collect();
-    let [owner, repo, kind, reference] = segments.as_slice() else {
-        return None;
-    };
-    if !matches!(*kind, "tar.gz" | "zip") {
+    let mut segments = path.splitn(4, '/');
+    let (owner, repo) = (segments.next()?, segments.next()?);
+    if !matches!(segments.next()?, "tar.gz" | "zip") {
         return None;
     }
+    let reference = segments.next()?;
+    let reference = reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/tags/"))
+        .or_else(|| (!reference.contains('/')).then_some(reference))?;
     purl("github", &format!("{owner}/{repo}"), reference, &[])
 }
 
@@ -497,6 +528,53 @@ mod tests {
     }
 
     /// A ref holding `@` is one version, never a second version separator.
+    #[test]
+    fn a_github_archive_is_named_by_its_ref_however_spelled() {
+        for (reference, version) in [
+            ("main", "main"),
+            ("refs/heads/main", "main"),
+            ("refs/tags/v1.0.5", "v1.0.5"),
+            ("refs/heads/feat/x", "feat%2Fx"),
+        ] {
+            let url = format!("https://codeload.github.com/o/r/zip/{reference}");
+            let want = format!("pkg:github/o/r@{version}");
+            assert_eq!(url_to_purl(&url).as_deref(), Some(&*want), "{url}");
+            assert_eq!(normalize(&want), Some(want), "{url}");
+        }
+        for reference in ["refs/pull/1/head", "refs/heads", "feat/x"] {
+            let url = format!("https://codeload.github.com/o/r/zip/{reference}");
+            assert_eq!(url_to_purl(&url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_release_asset_names_its_release() {
+        let release = |url: &str| Purl::from_release_url(url).map(|purl| purl.to_string());
+        let asset =
+            "https://github.com/Xalgorix/xalgorix/releases/download/v4.6.239/xalgorix-linux-amd64";
+        assert_eq!(
+            release(asset).as_deref(),
+            Some("pkg:github/xalgorix/xalgorix@v4.6.239")
+        );
+        assert_eq!(
+            url_to_purl(asset),
+            None,
+            "fetching the PURL would download the source archive instead"
+        );
+        for url in [
+            // `latest` moves, so it names no release.
+            "https://github.com/o/r/releases/latest/download/tool",
+            "https://github.com/o/r/releases/tag/v1",
+            "https://github.com/o/r/releases/download/v1/",
+            "https://github.com/o/r/releases/download/v1/a/b",
+            "https://github.com.evil.test/o/r/releases/download/v1/tool",
+            "https://github.com@evil.test/o/r/releases/download/v1/tool",
+            "ftp://github.com/o/r/releases/download/v1/tool",
+        ] {
+            assert_eq!(release(url), None, "named a release for {url}");
+        }
+    }
+
     #[test]
     fn github_ref_with_at_sign_stays_the_version() {
         let purl = Purl::from_url("https://codeload.github.com/owner/repo/zip/v1@x").unwrap();

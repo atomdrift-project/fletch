@@ -204,6 +204,26 @@ impl FetchRecord {
         }
     }
 
+    /// The URL to credit the bytes to: the last one on the way to them that a
+    /// reader can still open.
+    ///
+    /// That is [`final_url`](Self::final_url), unless an object store served
+    /// the bytes from a signed link. Such a link dies within the hour, carries
+    /// a credential, and often names the file by an opaque id, so the hop that
+    /// led to it is credited: for a GitHub release asset, the tagged
+    /// `releases/download` URL. When every hop is signed, the URL as requested.
+    /// `None` when the locator never resolved to a URL.
+    #[must_use]
+    pub fn source_url(&self) -> Option<&str> {
+        self.final_url
+            .iter()
+            .chain(self.redirects.iter().rev())
+            .map(String::as_str)
+            .find(|url| !is_signed_store_link(url))
+            .or(self.resolved_url.as_deref())
+            .or(self.final_url.as_deref())
+    }
+
     /// Whether the bytes came from the blob cache, fresh or stale, rather than
     /// the network.
     #[must_use]
@@ -232,6 +252,40 @@ impl FetchRecord {
         self.source_offset = r.offset;
         self.context.clone_from(&r.context);
     }
+}
+
+/// Object stores and CDNs that serve a file through a short-lived signed link.
+const SIGNED_LINK_STORES: &[&str] = &[
+    "amazonaws.com",
+    "blob.core.windows.net",
+    "cloudfront.net",
+    "githubusercontent.com",
+    "hf.co",
+    "r2.cloudflarestorage.com",
+    "storage.googleapis.com",
+];
+
+/// Whether `url` is a signed link into one of [`SIGNED_LINK_STORES`].
+///
+/// A signature alone does not count. Any server can put `sig=` in its own URL,
+/// and believing it would credit the shortener in front of a malware host in
+/// place of the host.
+fn is_signed_store_link(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    let stored = url.host_str().is_some_and(|host| {
+        SIGNED_LINK_STORES.iter().any(|store| {
+            host.strip_suffix(store)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        })
+    });
+    stored
+        && url.query_pairs().any(|(key, _)| {
+            ["sig", "signature", "x-amz-signature", "x-goog-signature"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+        })
 }
 
 /// `serde(default)` for [`FetchRecord::kind`]: a record serialized without
@@ -571,6 +625,57 @@ pub(super) mod tests {
         let mut r = Reference::new(locator, RefKind::Dependency, "test", "test");
         r.pinned_hash = pin;
         r
+    }
+
+    #[test]
+    fn source_url_is_the_last_hop_a_reader_can_open() {
+        let latest = "https://github.com/o/r/releases/latest/download/tool";
+        let tagged = "https://github.com/o/r/releases/download/v1.2.3/tool";
+        let signed = "https://release-assets.githubusercontent.com/github-production-release-asset/1/a0e9?sp=r&sig=x%3D&jwt=y";
+        let s3 = "https://bucket.s3.amazonaws.com/k?X-Amz-Signature=x";
+        for (redirects, last, want) in [
+            // A signed asset link gives way to the tagged release URL.
+            (vec![latest, tagged], signed, tagged),
+            (vec![tagged], s3, tagged),
+            // An ordinary redirect credits the host that served the bytes.
+            (
+                vec!["https://sho.rt/x"],
+                "https://evil.test/x.sh",
+                "https://evil.test/x.sh",
+            ),
+            // A server cannot hide behind its redirector by signing its URL.
+            (
+                vec!["https://sho.rt/x"],
+                "https://evil.test/x?sig=1",
+                "https://evil.test/x?sig=1",
+            ),
+            (
+                vec!["https://sho.rt/x"],
+                "https://evilamazonaws.com/x?sig=1",
+                "https://evilamazonaws.com/x?sig=1",
+            ),
+            // An unsigned link into a store is as good as any other.
+            (
+                vec!["https://sho.rt/x"],
+                "https://bucket.s3.amazonaws.com/k",
+                "https://bucket.s3.amazonaws.com/k",
+            ),
+            // Requested by its signed link, it has no other URL.
+            (vec![], s3, s3),
+        ] {
+            let rec = FetchRecord {
+                resolved_url: Some((*redirects.first().unwrap_or(&last)).to_owned()),
+                final_url: Some(last.to_owned()),
+                redirects: redirects.into_iter().map(str::to_owned).collect(),
+                ..FetchRecord::terminal("x".to_owned(), Outcome::Ok)
+            };
+            assert_eq!(rec.source_url(), Some(want), "served from {last}");
+        }
+
+        let mut rec = FetchRecord::terminal("x".to_owned(), Outcome::Ok);
+        assert_eq!(rec.source_url(), None);
+        rec.resolved_url = Some(tagged.to_owned());
+        assert_eq!(rec.source_url(), Some(tagged));
     }
 
     #[test]

@@ -2,6 +2,21 @@
 
 All notable changes to fletch. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.4.0 (2026-12-20)
+
+### Features
+
+- Names other tools give a registry, such as `pip`, crates, rubygems and packagist, are now accepted and fetched.
+- `FetchRecord::source_url` credits a download to a URL that still works, not a signed link that soon expires.
+- `Purl::from_release_url` names the GitHub release that a downloaded asset belongs to.
+
+### Fixes
+
+- Extensions from other marketplaces, such as Cursor's, are refused as unsupported, no longer answered with Microsoft's build.
+- GitHub archive URLs with a full ref, such as `refs/heads/main`, are now recognized as packages.
+- OpenBSD package file names like `curl-8.10.1` are now split into name and version.
+- Clojars libraries whose group repeats their name now have one PURL, not two.
+
 ## 3.3.0 (2026-12-16)
 
 ### Features
