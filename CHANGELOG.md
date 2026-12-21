@@ -16,6 +16,7 @@ All notable changes to fletch. Versions follow [semantic versioning](https://sem
 - GitHub archive URLs with a full ref, such as `refs/heads/main`, are now recognized as packages.
 - OpenBSD package file names like `curl-8.10.1` are now split into name and version.
 - Clojars libraries whose group repeats their name now have one PURL, not two.
+- Gateway errors that took over ten seconds are no longer retried; a stuck backend would only stall again.
 
 ## 3.3.0 (2026-12-16)
 
