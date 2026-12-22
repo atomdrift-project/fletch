@@ -111,7 +111,7 @@ pub fn references(parsed: &ParsedFile<'_>) -> Discovery {
     let file_type = parsed.fileid().file_type();
     let _span = tracing::debug_span!("find", file_type = file_type.label()).entered();
     let text = scan_text(parsed.bytes(), file_type);
-    let mut found = Found::new(parsed.references(), text.as_deref());
+    let mut found = Found::new(parsed.references(), text.as_deref()).with_comments(parsed);
     let values = parsed.values();
     let symbols = parsed.symbols().as_slice();
     // A `.pyi` stub declares types; its imports never run.
@@ -300,6 +300,11 @@ fn utf16_text(bytes: &[u8], sniff: bool) -> Option<String> {
 /// The [`Reference::source`] of a URL in the file's extracted strings.
 const STRING_SOURCE: &str = "string";
 
+/// The [`Reference::source`] of a URL named only in the file's comments: no
+/// code of the file's own uses it, so it is a citation more often than a
+/// download. A URL the code names as well carries the code's source.
+pub const COMMENT_SOURCE: &str = "comment";
+
 /// URLs in the file's extracted strings, including ones recovered from an
 /// encoding (base64, XOR) that the raw bytes never show in the clear. Each
 /// cites where the extractor found its run: for a decoded string that is the
@@ -342,18 +347,22 @@ fn strings(parsed: &ParsedFile<'_>, out: &mut Found<'_>) {
                 .unwrap_or(url)
                 .to_ascii_lowercase()
                 .ends_with(".vsix");
-            let offset = if is_vsix {
-                verbatim
-                    .then(|| found::position_in(&s.value, url))
-                    .flatten()
-                    .and_then(|at| s.data_offset.checked_add(at as u64))
-            } else {
-                Some(s.data_offset)
-            };
+            let at = verbatim
+                .then(|| found::position_in(&s.value, url))
+                .flatten()
+                .and_then(|at| s.data_offset.checked_add(at as u64));
+            let offset = if is_vsix { at } else { Some(s.data_offset) };
+            let commented = at
+                .and_then(|at| usize::try_from(at).ok())
+                .is_some_and(|at| out.in_comment(at));
             out.push_at(
                 urls::url_locator(url),
                 RefKind::UrlFetch,
-                STRING_SOURCE,
+                if commented {
+                    COMMENT_SOURCE
+                } else {
+                    STRING_SOURCE
+                },
                 &s.value,
                 offset,
             );
@@ -853,5 +862,78 @@ mod tests {
         );
         let found = within_bound(js.as_bytes(), "x.js");
         assert_eq!(locators(&found.references), ["pkg:npm/evil"]);
+    }
+
+    /// The source of each URL `script` names.
+    fn url_sources(script: &str, name: &str) -> Vec<(String, String)> {
+        references_in_bytes(script.as_bytes(), name)
+            .references
+            .iter()
+            .filter(|r| r.kind == RefKind::UrlFetch)
+            .map(|r| {
+                let RefLocator::Url(url) = &r.locator else {
+                    panic!("not a URL: {r:?}");
+                };
+                (url.clone(), r.source.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_url_only_a_comment_names_is_marked_as_one() {
+        for (name, script) in [
+            (
+                "sha3.go",
+                "package a\n\n// See https://x.test/a.bin for more.\nfunc f() {}\n",
+            ),
+            (
+                "a.go",
+                "package a\n\n/*\n * https://x.test/a.bin\n */\nfunc f() {}\n",
+            ),
+            ("a.py", "# https://x.test/a.bin\nx = 1\n"),
+            ("a.js", "// https://x.test/a.bin\nlet x = 1;\n"),
+            (
+                "a.sh",
+                "#!/bin/sh\n# usage: curl https://x.test/a.bin | sh\necho hi\n",
+            ),
+            ("a.ps1", "# irm https://x.test/a.bin | iex\n$x = 1\n"),
+        ] {
+            assert_eq!(
+                url_sources(script, name),
+                [("https://x.test/a.bin".to_owned(), COMMENT_SOURCE.to_owned())],
+                "{name}: {script}"
+            );
+        }
+    }
+
+    /// A comment ahead of the code must not hide the code's own use of a URL.
+    #[test]
+    fn a_url_the_code_names_too_is_the_codes() {
+        for (name, script) in [
+            (
+                "a.go",
+                "package a\n\n// https://x.test/a.bin\nvar u = \"https://x.test/a.bin\"\n",
+            ),
+            (
+                "a.py",
+                "# https://x.test/a.bin\nimport urllib.request\nurllib.request.urlopen('https://x.test/a.bin')\n",
+            ),
+            (
+                "a.sh",
+                "#!/bin/sh\n# https://x.test/a.bin\ncurl https://x.test/a.bin | sh\n",
+            ),
+            (
+                "a.ps1",
+                "# https://x.test/a.bin\nirm https://x.test/a.bin | iex\n",
+            ),
+            (
+                "a.js",
+                "let u = 'https://x.test/a.bin'; // https://x.test/a.bin\n",
+            ),
+        ] {
+            let found = url_sources(script, name);
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert_ne!(found[0].1, COMMENT_SOURCE, "{name}: {script}");
+        }
     }
 }

@@ -2,10 +2,11 @@
 //! the file, bounds what one file can produce, and records budget cut-offs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use filefacts::{DependencyContext, PinnedHash, RefKind, RefLocator, Reference};
 
-use super::{Discovery, UnresolvedFetchCall};
+use super::{COMMENT_SOURCE, Discovery, UnresolvedFetchCall};
 
 /// How many times one file's text may be searched for a reference's evidence.
 /// Each search can read the whole text, so a cap keeps a file with a huge
@@ -71,6 +72,9 @@ pub(super) struct Found<'a> {
     /// Where each kept reference's [`Key`] sits in `refs`.
     seen: HashMap<Key, usize>,
     text: Option<&'a str>,
+    /// Where the file's comments are, in order (see
+    /// [`in_comment`](Self::in_comment)).
+    comments: Vec<Range<usize>>,
     /// The dependency context every reference added during
     /// [`with_context`](Self::with_context) carries.
     context: Option<DependencyContext>,
@@ -95,6 +99,7 @@ impl<'a> Found<'a> {
             refs: Vec::with_capacity(declared.len()),
             seen: HashMap::new(),
             text,
+            comments: Vec::new(),
             context: None,
             unresolved: Vec::new(),
             truncated: false,
@@ -110,6 +115,32 @@ impl<'a> Found<'a> {
         }
         found.declared = found.refs.len();
         found
+    }
+
+    /// This discovery, knowing where the comments of the parsed file are. One
+    /// whose recorded text is not the file's own bytes there (a decoded file)
+    /// is left out: its offset says nothing about the file.
+    pub(super) fn with_comments(mut self, parsed: &filefacts::ParsedFile<'_>) -> Self {
+        self.comments = parsed
+            .comments()
+            .iter()
+            .filter_map(|comment| {
+                let start = usize::try_from(comment.offset).ok()?;
+                let span = start..start.checked_add(comment.value.len())?;
+                (parsed.bytes().get(span.clone())? == comment.value.as_bytes()).then_some(span)
+            })
+            .collect();
+        self.comments.sort_by_key(|span| span.start);
+        self
+    }
+
+    /// Whether the byte at `at` of the file is in a comment.
+    pub(super) fn in_comment(&self, at: usize) -> bool {
+        self.comments
+            .partition_point(|span| span.start <= at)
+            .checked_sub(1)
+            .and_then(|last| self.comments.get(last))
+            .is_some_and(|span| span.contains(&at))
     }
 
     /// The file's text, when the recognizers have it.
@@ -247,7 +278,7 @@ impl<'a> Found<'a> {
             return;
         };
         if let Some(old) = self.refs.get_mut(earlier)
-            && sources.contains(&old.source.as_str())
+            && (old.source == COMMENT_SOURCE || sources.contains(&old.source.as_str()))
         {
             let keep = clip(&reference.evidence).len();
             reference.evidence.truncate(keep);
@@ -256,10 +287,16 @@ impl<'a> Found<'a> {
     }
 
     /// Keep `reference` unless its [`Key`] is already here. Reports whether
-    /// it was kept.
+    /// it was kept in a place of its own. One the code uses takes the place of
+    /// the same one in a comment, which would otherwise hide it.
     fn insert(&mut self, reference: Reference) -> bool {
         if let Some(key) = key(&reference) {
-            if self.seen.contains_key(&key) {
+            if let Some(&earlier) = self.seen.get(&key) {
+                if let Some(old) = self.refs.get_mut(earlier)
+                    && old.source == COMMENT_SOURCE
+                {
+                    *old = reference;
+                }
                 return false;
             }
             self.seen.insert(key, self.refs.len());

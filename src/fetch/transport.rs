@@ -13,6 +13,7 @@ use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 
 use crate::fetch::BlobCache;
+use crate::fetch::breaker::Breaker;
 use crate::fetch::ssrf::{NonPublicHost, SafeResolver, guard_host};
 use crate::fetch::unanswered::Unanswered;
 
@@ -80,7 +81,8 @@ const MAX_HOLD: Duration = Duration::from_hours(24);
 /// How many pauses one request waits out before failing.
 const BACKOFF_RETRIES: u32 = 3;
 
-/// How many times a GET whose connection failed is sent again.
+/// How many times a GET whose connection failed is sent again. One that timed
+/// out is not: a server silent for that long will be silent again.
 const CONNECT_RETRIES: u32 = 2;
 
 /// Wall-clock ceiling on one GET or POST, redirect hops and body included. The
@@ -90,7 +92,7 @@ const CONNECT_RETRIES: u32 = 2;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(600);
 
 /// The longest one send waits for a response to begin, or one body read for
-/// its next bytes.
+/// its next bytes, unless [`HttpFetch::with_timeout`] sets another.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The longest one send waits for its connection: the name, the handshake and
@@ -384,10 +386,9 @@ impl FetchError {
 /// Why one send failed.
 #[derive(Debug)]
 enum SendFailure {
-    /// Before any response began: the connection failed, or the response
-    /// did not begin in time.
+    /// The connection failed.
     Connecting(FetchError),
-    /// Anything else, a host that let [`CONNECT_TIMEOUT`] pass included.
+    /// Anything else, a timeout included.
     Other(FetchError),
 }
 
@@ -435,11 +436,15 @@ fn retry_get_send<T>(
 #[derive(Debug)]
 pub struct HttpFetch {
     client: reqwest::blocking::Client,
+    /// The longest wait for a response to begin, or for its next bytes.
+    timeout: Duration,
     /// A response is abandoned past this many bytes.
     max_bytes: u64,
     /// Hosts that asked to be left alone, shared by every request through this
     /// client, so its workers learn it once rather than each the hard way.
     backoff: Backoff,
+    /// Whether servers keep timing out; see [`Self::pausing_when_offline`].
+    breaker: Option<Breaker>,
     /// Lifts GitHub's anonymous API rate limit; see [`Self::github_token`].
     github_token: Option<Secret>,
     /// The hosts that did not answer; see [`Self::remembering_unanswered`].
@@ -451,10 +456,17 @@ impl HttpFetch {
     /// the SSRF-guarding resolver installed. Fails only when the TLS backend
     /// cannot be initialised.
     pub fn new() -> Result<Self, FetchError> {
+        Self::with_timeout(SEND_TIMEOUT)
+    }
+
+    /// [`Self::new`], waiting at most `timeout` for a response to begin and
+    /// for each next part of its body, and no longer than that to connect. A
+    /// large body that keeps arriving is not cut short by it.
+    pub fn with_timeout(timeout: Duration) -> Result<Self, FetchError> {
         let client = reqwest::blocking::Client::builder()
             .user_agent("fletch")
-            .timeout(SEND_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT.min(timeout))
             // Through a proxy, the proxy resolves the target host and
             // SafeResolver only ever sees the proxy's, so `HTTPS_PROXY` in the
             // environment would switch the SSRF guard off.
@@ -466,8 +478,10 @@ impl HttpFetch {
             .map_err(|e| FetchError::Transport(format!("http client: {e}")))?;
         Ok(Self {
             client,
+            timeout,
             max_bytes: DEFAULT_MAX_FETCH_BYTES,
             backoff: Backoff::default(),
+            breaker: None,
             github_token: None,
             unanswered: None,
         })
@@ -482,6 +496,18 @@ impl HttpFetch {
     pub fn remembering_unanswered(self, cache: BlobCache) -> Self {
         Self {
             unanswered: Some(Unanswered::new(cache)),
+            ..self
+        }
+    }
+
+    /// This client, failing every request unsent for a minute once three in a
+    /// row have timed out, whichever servers they were for: the machine is
+    /// likely offline. For references that are followed in passing; a client
+    /// for the one thing its caller needs should ask regardless.
+    #[must_use]
+    pub fn pausing_when_offline(self) -> Self {
+        Self {
+            breaker: Some(Breaker::default()),
             ..self
         }
     }
@@ -560,6 +586,7 @@ impl HttpFetch {
                 );
                 return Err(FetchError::Timeout);
             }
+            self.check_online(&host)?;
             let sent = Instant::now();
             let resp = retry_get_send(
                 deadline,
@@ -571,32 +598,27 @@ impl HttpFetch {
                     })?;
                     // reqwest makes a per-request timeout a total one that
                     // bounds the body too, so set one only to stop at the
-                    // deadline; otherwise the client's SEND_TIMEOUT bounds
+                    // deadline; otherwise the client's own timeout bounds
                     // each wait and `copy_bounded` bounds the whole body.
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    let attempt = if remaining < SEND_TIMEOUT {
+                    let attempt = if remaining < self.timeout {
                         attempt.timeout(remaining)
                     } else {
                         attempt
                     };
                     super::http_log::send(attempt).map_err(|error| {
-                        // The kernel has already sent its SYN several times
-                        // over: asking again waits as long for the same
-                        // silence.
-                        if error.is_connect() && error.is_timeout() {
-                            if let Some(hosts) = unanswered {
-                                hosts.note(&current);
-                            }
-                            SendFailure::Other(map_send_err(error))
-                        } else if error.is_connect() || error.is_timeout() {
-                            SendFailure::Connecting(map_send_err(error))
-                        } else {
-                            SendFailure::Other(map_send_err(error))
+                        if error.is_connect()
+                            && error.is_timeout()
+                            && let Some(hosts) = unanswered
+                        {
+                            hosts.note(&current);
                         }
+                        send_failure(error)
                     })
                 },
                 std::thread::sleep,
-            )?;
+            );
+            let resp = self.heard(resp)?;
             let status = resp.status();
             let quick = sent.elapsed() < SLOW_FAILURE;
             if self.wait_out(&host, &key, &resp, &mut waits, deadline, quick)? {
@@ -662,6 +684,7 @@ impl HttpFetch {
         let mut waits = 0;
         let resp = loop {
             self.backoff.wait(&key, deadline)?;
+            self.check_online(&host)?;
             let mut req = self.client.post(target.clone()).body(body.to_vec());
             for (name, value) in request.headers {
                 req = req.header(*name, *value);
@@ -669,7 +692,7 @@ impl HttpFetch {
             if let Some(token) = token {
                 req = req.bearer_auth(token);
             }
-            let resp = super::http_log::send(req).map_err(map_send_err)?;
+            let resp = self.heard(super::http_log::send(req).map_err(map_send_err))?;
             if !self.wait_out(&host, &key, &resp, &mut waits, deadline, false)? {
                 break resp;
             }
@@ -682,6 +705,37 @@ impl HttpFetch {
             target.to_string(),
             Vec::new(),
         )
+    }
+
+    /// The timeout a request to `host` would be, when servers keep timing out.
+    fn check_online(&self, host: &str) -> Result<(), FetchError> {
+        if self
+            .breaker
+            .as_ref()
+            .is_some_and(|breaker| breaker.is_open(Instant::now()))
+        {
+            tracing::debug!(
+                target: "transport",
+                host,
+                "servers keep timing out; failing without asking"
+            );
+            return Err(FetchError::Timeout);
+        }
+        Ok(())
+    }
+
+    /// Tell the [`Breaker`] how one send went. Any response shows the network
+    /// is there, whatever its status. A connection that failed at once says
+    /// nothing either way.
+    fn heard<T>(&self, sent: Result<T, FetchError>) -> Result<T, FetchError> {
+        if let Some(breaker) = &self.breaker {
+            match &sent {
+                Ok(_) => breaker.answered(),
+                Err(FetchError::Timeout) => breaker.timed_out(Instant::now()),
+                Err(_) => {}
+            }
+        }
+        sent
     }
 
     /// The response-size ceiling for `request`, which starts at `url`: the
@@ -1146,6 +1200,16 @@ fn response_headers(resp: &reqwest::blocking::Response) -> Vec<(String, String)>
                 .map(|val| (k.as_str().to_string(), val.to_string()))
         })
         .collect()
+}
+
+/// `error` as the failure that decides whether to send again: a connection
+/// refused or reset at once may be made a moment later, a silent one not.
+fn send_failure(error: reqwest::Error) -> SendFailure {
+    if error.is_connect() && !error.is_timeout() {
+        SendFailure::Connecting(map_send_err(error))
+    } else {
+        SendFailure::Other(map_send_err(error))
+    }
 }
 
 /// Classify a send failure. Its message names the host but never the URL: a
@@ -1746,10 +1810,64 @@ mod tests {
         assert!(plain.unanswered_for(&sample).is_none());
     }
 
+    /// A server that accepts a connection and says nothing is asked once, and
+    /// only for as long as the client's timeout; a refused connection, which
+    /// costs nothing to try, is worth asking again.
+    #[test]
+    fn a_silent_server_is_not_asked_again() {
+        // The SSRF floor refuses loopback, so the send is made without it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/", listener.local_addr().expect("address"));
+        let net = HttpFetch::with_timeout(Duration::from_millis(100)).expect("client");
+        let send = || net.client.get(&url).send().expect_err("no answer");
+
+        let started = Instant::now();
+        assert!(matches!(
+            send_failure(send()),
+            SendFailure::Other(FetchError::Timeout)
+        ));
+        assert!(started.elapsed() < SEND_TIMEOUT);
+
+        drop(listener);
+        assert!(matches!(
+            send_failure(send()),
+            SendFailure::Connecting(FetchError::Transport(_))
+        ));
+    }
+
+    /// Three timeouts in a row, from any servers, stop every request, a
+    /// registry's and a POST included; a client not asked to pause goes on.
+    #[test]
+    fn three_timeouts_from_any_servers_pause_every_request() {
+        let net = HttpFetch::new().expect("client").pausing_when_offline();
+        let timed_out = || net.heard::<()>(Err(FetchError::Timeout));
+        for _ in 0..2 {
+            let _ = timed_out();
+        }
+        assert!(net.check_online("up.test").is_ok());
+        // A refused connection neither counts nor clears the count.
+        let _ = net.heard::<()>(Err(FetchError::Transport("refused".into())));
+        let _ = timed_out();
+        for request in [
+            Request::get("https://api.npmjs.org/x"),
+            Request::post("https://other.invalid/x", b"{}"),
+        ] {
+            assert_eq!(net.send(&request), Err(FetchError::Timeout));
+        }
+        assert_eq!(net.heard(Ok(1)), Ok(1));
+        assert!(net.check_online("up.test").is_ok(), "an answer resumes it");
+
+        let plain = HttpFetch::new().expect("client");
+        for _ in 0..3 {
+            let _ = plain.heard::<()>(Err(FetchError::Timeout));
+        }
+        assert!(plain.check_online("up.test").is_ok());
+    }
+
     #[test]
     fn persistent_failure_is_returned_after_three_attempts() {
         let mut attempts = 0;
-        let error = FetchError::Timeout;
+        let error = FetchError::Transport("connection reset".into());
         let result: Result<(), _> = retry_get_send(
             Instant::now() + Duration::from_secs(10),
             || {

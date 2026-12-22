@@ -19,6 +19,7 @@ use filefacts::RefLocator;
 use sha2::{Digest, Sha256};
 
 mod batch;
+mod breaker;
 pub(crate) mod cache;
 mod coordinate;
 mod coverage;

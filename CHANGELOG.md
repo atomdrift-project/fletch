@@ -16,8 +16,15 @@ All notable changes to fletch. Versions follow [semantic versioning](https://sem
 - Control characters in discovered URLs are now encoded or dropped, so printing one cannot drive your terminal.
 - Crafted NuGet manifests, container layer headers and scripts can no longer consume excessive memory or time.
 
+### Features
+
+- `HttpFetch::with_timeout` sets how long a silent server is waited on; the default is still 30 seconds.
+- `HttpFetch::pausing_when_offline` stops asking anyone for a minute after three timeouts in a row.
+- URLs named only in a file's comments now carry the source `comment`, so callers can leave them alone.
+
 ### Fixes
 
+- A request that timed out is no longer sent again.
 - Chrome extensions are recorded under the version the store served and verified against its SHA-256.
 - Chrome extensions pinned to a version the store no longer serves are refused, not answered with the current one.
 - Chrome extensions that need a browser newer than Chrome 120 can now be fetched.

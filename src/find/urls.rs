@@ -3,7 +3,7 @@
 
 use filefacts::{Arg, RefKind, RefLocator, Reference, Symbol};
 
-use super::found::Found;
+use super::found::{Found, position_in};
 use super::shell::{SEPARATORS, tool_name};
 use super::{Discovery, Lang, UnresolvedFetchCall};
 use crate::fetch::is_http_url;
@@ -11,9 +11,17 @@ use crate::purl::encode_component;
 
 /// Scan text line by line for `http`/`https` URLs (curl/wget targets, a URL in
 /// a variable) and emit a [`RefKind::UrlFetch`] per URL, cited by its line.
+/// One in a comment is left to the string scan, which marks it as such.
 pub(super) fn urls(text: &str, source: &str, out: &mut Found<'_>) {
     for line in text.lines() {
-        let locators = extract_urls(line).map(url_locator);
+        let locators: Vec<_> = extract_urls(line)
+            .filter(|url| {
+                !out.text()
+                    .and_then(|text| position_in(text, url))
+                    .is_some_and(|at| out.in_comment(at))
+            })
+            .map(url_locator)
+            .collect();
         out.push(locators, RefKind::UrlFetch, source, line.trim(), None);
     }
 }
