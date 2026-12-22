@@ -116,7 +116,7 @@ struct Resolver<'a> {
     /// (`exec` → `node:child_process.exec`, `cp` → `child_process`). Imports
     /// are immutable and hoisted, so one consulted only when no local binding
     /// shadows the name stays exact. `None` when the name is imported twice.
-    imports: HashMap<&'a str, Option<String>>,
+    imports: HashMap<&'a str, Option<Import<'a>>>,
     /// Identifiers inside a `with` body, which may name any property of its
     /// object: they resolve to nothing.
     opaque: HashSet<usize>,
@@ -331,6 +331,11 @@ fn resolved_command<'a>(
     let argument = node.child_by_field_name("arguments")?.named_child(0)?;
     Some((source, resolver.string(argument, 0)?))
 }
+
+/// What an ESM import names: a module and, for a named import, its member.
+/// Kept apart, borrowed from the file: joined, a long module name would be
+/// copied for each of its specifiers.
+type Import<'a> = (&'a str, Option<&'a str>);
 
 impl<'a> Resolver<'a> {
     /// Charge `bytes` of built text to the file's budget; `None` once it is
@@ -589,10 +594,10 @@ impl<'a> Resolver<'a> {
         let mut nodes = vec![clause];
         while let Some(node) = nodes.pop() {
             let binding = match node.kind() {
-                "identifier" => self.raw(node).map(|local| (local, module.to_owned())),
+                "identifier" => self.raw(node).map(|local| (local, (module, None))),
                 "import_specifier" => node.child_by_field_name("name").and_then(|name| {
                     let local = node.child_by_field_name("alias").unwrap_or(name);
-                    Some((self.raw(local)?, format!("{module}.{}", self.raw(name)?)))
+                    Some((self.raw(local)?, (module, Some(self.raw(name)?))))
                 }),
                 _ => {
                     nodes.extend(node.named_children(&mut cursor));
@@ -642,10 +647,19 @@ impl<'a> Resolver<'a> {
                 "assignment_pattern" | "object_assignment_pattern" => {
                     nodes.extend(node.child_by_field_name("left").map(|left| (left, None)));
                 }
-                _ => {
+                // Nor do a computed key, or a TypeScript parameter's type and
+                // default, which can nest functions the same way.
+                "pair_pattern" => {
+                    nodes.extend(node.child_by_field_name("value").map(|value| (value, None)));
+                }
+                "required_parameter" | "optional_parameter" => {
+                    nodes.extend(node.child_by_field_name("pattern").map(|name| (name, None)));
+                }
+                "formal_parameters" | "array_pattern" | "rest_pattern" => {
                     let mut cursor = node.walk();
                     nodes.extend(node.named_children(&mut cursor).map(|child| (child, None)));
                 }
+                _ => {}
             }
         }
     }
@@ -679,7 +693,12 @@ impl<'a> Resolver<'a> {
     /// it is no longer a constant. A member target writes a property, not a
     /// binding, but its root is no longer a trusted global.
     fn invalidate(&mut self, mut targets: Vec<Node<'a>>) {
+        // Targets can nest in one another; each node is walked once.
+        let mut walked = HashSet::new();
         while let Some(node) = targets.pop() {
+            if !walked.insert(node.id()) {
+                continue;
+            }
             let mut root = node;
             while matches!(root.kind(), "member_expression" | "subscript_expression") {
                 let Some(object) = root.child_by_field_name("object") else {
@@ -784,9 +803,12 @@ impl<'a> Resolver<'a> {
             return None;
         }
         let Some(key) = self.key(node) else {
-            let api = self.imports.get(self.raw(node)?)?.as_ref()?;
-            self.spend(api.len())?;
-            return Some(Value::Api(api.clone()));
+            let (module, member) = (*self.imports.get(self.raw(node)?)?)?;
+            if let Some(member) = member {
+                return self.member(module, member);
+            }
+            self.spend(module.len())?;
+            return Some(Value::Api(module.to_owned()));
         };
         let init = (*self.bindings.get(&key)?)?;
         let (Init::Value(source) | Init::Member(source, _)) = init;

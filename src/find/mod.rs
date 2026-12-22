@@ -319,7 +319,18 @@ fn strings(parsed: &ParsedFile<'_>, out: &mut Found<'_>) {
             decoded_shells += 1;
             shell_vars::scan_decoded_string(&s.value, s.data_offset, out);
         }
+        // Whether the run is in the file as it reads, compared at most once: a
+        // long run can hold a URL every few bytes.
+        let verbatim = std::cell::LazyCell::new(|| {
+            usize::try_from(s.data_offset)
+                .ok()
+                .and_then(|start| parsed.bytes().get(start..start.checked_add(s.value.len())?))
+                .is_some_and(|run| run == s.value.as_bytes())
+        });
         for url in urls::extract_urls(&s.value) {
+            if out.is_full() {
+                return;
+            }
             // A VSIX absence can become evidence about the specific fetch
             // which consumes it. Cite the URL itself only when the decoded
             // text run is byte-for-byte present at the recorded offset.
@@ -332,13 +343,10 @@ fn strings(parsed: &ParsedFile<'_>, out: &mut Found<'_>) {
                 .to_ascii_lowercase()
                 .ends_with(".vsix");
             let offset = if is_vsix {
-                usize::try_from(s.data_offset).ok().and_then(|start| {
-                    let end = start.checked_add(s.value.len())?;
-                    (parsed.bytes().get(start..end)? == s.value.as_bytes())
-                        .then(|| found::position_in(&s.value, url))
-                        .flatten()
-                        .and_then(|at| s.data_offset.checked_add(at as u64))
-                })
+                verbatim
+                    .then(|| found::position_in(&s.value, url))
+                    .flatten()
+                    .and_then(|at| s.data_offset.checked_add(at as u64))
             } else {
                 Some(s.data_offset)
             };

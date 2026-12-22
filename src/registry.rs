@@ -300,6 +300,17 @@ pub(crate) fn is_public_registry_host(host: &str) -> bool {
         .any(|registry| registry.serves(host))
 }
 
+/// Whether the web URL `url` is on one of type `typ`'s public registry hosts,
+/// whatever it names there.
+pub(crate) fn is_public_host_of(typ: &str, url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url
+                .host_str()
+                .is_some_and(|host| public_registry(typ).is_some_and(|r| r.serves(host)))
+    })
+}
+
 /// Whether `url`, a `repository_url` qualifier on a PURL of type `typ`, names
 /// the public registry fletch reads that type's metadata from.
 ///

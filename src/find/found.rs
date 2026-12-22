@@ -12,6 +12,11 @@ use super::{Discovery, UnresolvedFetchCall};
 /// number of references from costing time quadratic in its size.
 const EVIDENCE_SEARCHES: usize = 64;
 
+/// The bytes of evidence compared with the last evidence searched for. An npm
+/// hook can name a package per word or per command, each citing the whole
+/// hook, so the comparisons too would cost quadratic time.
+const EVIDENCE_COMPARES: usize = 1 << 30;
+
 /// The most evidence one reference keeps. Evidence is often a whole line, and
 /// a crafted line can name a package per token: copying it for each would
 /// cost memory quadratic in the line's length.
@@ -73,6 +78,8 @@ pub(super) struct Found<'a> {
     truncated: bool,
     /// Evidence searches left (see [`EVIDENCE_SEARCHES`]).
     searches: usize,
+    /// Bytes of evidence still compared (see [`EVIDENCE_COMPARES`]).
+    compares: usize,
     /// The last evidence searched for and where it was found, so the
     /// packages of one command line share one search.
     last_search: Option<(String, Option<u64>)>,
@@ -92,6 +99,7 @@ impl<'a> Found<'a> {
             unresolved: Vec::new(),
             truncated: false,
             searches: EVIDENCE_SEARCHES,
+            compares: EVIDENCE_COMPARES,
             last_search: None,
             room: MAX_FOUND_REFS,
             declared: 0,
@@ -163,9 +171,12 @@ impl<'a> Found<'a> {
     /// within the file's search allowance.
     fn search(&mut self, evidence: &str, locator: &RefLocator) -> Option<u64> {
         if let Some((last, at)) = &self.last_search
-            && last == evidence
+            && last.len() == evidence.len()
         {
-            return *at;
+            self.compares = self.compares.checked_sub(evidence.len())?;
+            if last == evidence {
+                return *at;
+            }
         }
         let text = self.text?;
         if self.searches == 0 {

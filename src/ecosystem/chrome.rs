@@ -1,15 +1,123 @@
 //! The Chrome Web Store: registry metadata, read from the public listing
-//! page (the store has no JSON API).
+//! page (the store has no JSON API), and artifact resolution through the
+//! update service Chrome itself installs from.
 
 use filefacts::{Ecosystem, Registry};
 
-use crate::ecosystem::{Coordinates, civil_secs, decode_entities, five_star, release_time};
-use crate::fetch::{BlobCache, Fetch, cached_metadata_status};
+use crate::ecosystem::{
+    Coordinates, civil_secs, decode_entities, five_star, immutable_or_fresh, release_time,
+};
+use crate::fetch::{
+    ArtifactCandidate, ArtifactKind, BlobCache, Fetch, artifact_candidate, cached_metadata_status,
+};
 use crate::registry::RegistryError;
 
 /// The heading of the details section the store renders after the
 /// developer's overview.
 const DETAILS: &str = ">Details</h2>";
+
+/// The largest update-check answer read; a real one is under a kilobyte.
+const MAX_UPDATE_CHECK_BYTES: usize = 16 << 10;
+
+/// The update service's URL for extension `id`, answering with `response`: a
+/// `redirect` to the current CRX, or an `updatecheck` document describing it.
+/// It names no CRX to a browser older than the extension asks for, so the
+/// version claimed is one no release has reached.
+pub(crate) fn update_service(id: &str, response: &str) -> String {
+    format!(
+        "https://clients2.google.com/service/update2/crx?response={response}&prodversion=9999&acceptformat=crx2,crx3&x=id%3D{id}%26installsource%3Dondemand%26uc"
+    )
+}
+
+/// The CRX the store serves for the extension `c` names, with the version and
+/// sha256 its update service states. The store serves the current release
+/// alone, so any other version asked for is refused, never answered with the
+/// current one.
+pub(crate) fn chrome_artifact(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<ArtifactCandidate, RegistryError> {
+    let id = c.bare_name(&[])?;
+    if let Some(name) = c.purl().qualifier("file_name")
+        && !name.to_ascii_lowercase().ends_with(".crx")
+    {
+        tracing::debug!(file_name = %name.escape_debug(), "the Chrome store serves only CRX files");
+        return Err(RegistryError::NoRecord);
+    }
+    let url = update_service(id, "updatecheck");
+    let resolve = |cache: &BlobCache| {
+        let bytes = cached_metadata_status(&url, &[], net, cache)?;
+        let candidate = update_check(id, &url, &bytes)?;
+        // Unusable, it would leave the CRX filed under no version at all.
+        let version = candidate.version.as_deref();
+        if version.and_then(|v| c.purl().with_version(v)).is_none() {
+            return Err(RegistryError::Malformed {
+                url: url.clone(),
+                reason: "update check names an unusable version".into(),
+            });
+        }
+        if c.version().is_some() && c.version() != version {
+            tracing::debug!(
+                url,
+                current = ?version,
+                "Chrome extension refused: the store no longer serves the version asked for"
+            );
+            return Err(RegistryError::NoRecord);
+        }
+        Ok(candidate)
+    };
+    match c.version() {
+        Some(_) => immutable_or_fresh(cache, resolve),
+        None => resolve(&cache.with_meta_ttl(cache.meta_ttl_unpinned())),
+    }
+}
+
+/// The CRX that `bytes`, the update service's answer from `url`, describes
+/// for extension `id`. An extension the store does not serve has none.
+fn update_check(id: &str, url: &str, bytes: &[u8]) -> Result<ArtifactCandidate, RegistryError> {
+    let malformed = |reason: String| RegistryError::Malformed {
+        url: url.to_string(),
+        reason,
+    };
+    // The XML parser's worst case grows faster than its input.
+    if bytes.len() > MAX_UPDATE_CHECK_BYTES {
+        return Err(malformed("update check too large".into()));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| malformed(e.to_string()))?;
+    let dom = roxmltree::Document::parse(text).map_err(|e| malformed(e.to_string()))?;
+    let check = dom
+        .descendants()
+        .find(|node| node.tag_name().name() == "app" && node.attribute("appid") == Some(id))
+        .and_then(|app| {
+            app.children()
+                .find(|node| node.tag_name().name() == "updatecheck")
+        })
+        .filter(|check| check.attribute("status") == Some("ok"))
+        .ok_or_else(|| {
+            tracing::debug!(url, "Chrome extension unresolved: the store serves no CRX");
+            RegistryError::NoRecord
+        })?;
+    let (Some(version), Some(crx), Some(sha256)) = (
+        check.attribute("version").filter(|v| !v.is_empty()),
+        check
+            .attribute("codebase")
+            .filter(|crx| crx.starts_with("https://")),
+        check
+            .attribute("hash_sha256")
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())),
+    ) else {
+        return Err(malformed(
+            "update check lacks a version, an https URL or a sha256".into(),
+        ));
+    };
+    let mut candidate = artifact_candidate(crx.to_string(), ArtifactKind::Other);
+    candidate.version = Some(version.to_string());
+    candidate
+        .checksums
+        .insert("sha256".into(), sha256.to_ascii_lowercase());
+    Ok(candidate)
+}
 
 /// Look up the extension `c` names from its listing page: what it claims to be
 /// (title and summary), how far it reaches (users), how it is rated, which

@@ -634,6 +634,64 @@ fn resolve_firefox_uses_exact_version_and_refines_latest() {
     assert!(refusal("pkg:firefox/surf-click@1.0.9", &net, &cache).is_some());
 }
 
+/// The store serves only the current release, so that is what an unpinned
+/// extension is recorded as, and the only version a pin may name.
+#[test]
+fn a_chrome_extension_is_recorded_as_the_release_the_store_serves() {
+    let id = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+    let check = crate::ecosystem::chrome::update_service(id, "updatecheck");
+    let crx = "https://clients2.googleusercontent.com/crx/blobs/AVFY/X_2026_1218_1630_0.crx";
+    let answer = |app: &str, attributes: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><gupdate xmlns="http://www.google.com/update2/response" protocol="2.0" server="prod"><daystart elapsed_days="7295" elapsed_seconds="32279"/><app appid="{app}" cohort="1::" cohortname="" status="ok"><updatecheck _esbAllowlist="true" {attributes}/></app></gupdate>"#
+        )
+    };
+    let sha256 = sha256_hex(b"CRX");
+    let served = format!(
+        r#"codebase="{crx}" hash_sha256="{sha256}" protected="0" size="3" status="ok" version="2026.1218.1630""#
+    );
+    let cache = BlobCache::disabled();
+    let current = answer(id, &served);
+    let fetched = |purl: &str, body: &[u8]| {
+        let net = Fixtures::default()
+            .with(&check, current.as_bytes())
+            .with(crx, body);
+        fetch_ref(&dep(RefLocator::Purl(purl.into()), None), &net, &cache)
+    };
+
+    let base = format!("pkg:chrome-extension/{id}");
+    let exact = format!("{base}@2026.1218.1630?checksum=sha256:{sha256}");
+    for purl in [&base, &format!("{base}@2026.1218.1630"), &exact] {
+        let rec = fetched(purl, b"CRX");
+        assert_eq!(rec.outcome, Outcome::Ok, "{purl}");
+        assert_eq!(rec.locator, exact, "{purl}");
+        assert_eq!(rec.resolved_url.as_deref(), Some(crx), "{purl}");
+    }
+    // Bytes that are not the ones the store described do not pass.
+    assert_eq!(fetched(&base, b"other").outcome, Outcome::PinMismatch);
+
+    // Another version is never answered with the current one, nor given a
+    // URL offline.
+    let old = format!("{base}@1.0");
+    assert_ne!(fetched(&old, b"CRX").outcome, Outcome::Ok);
+    assert_eq!(fetched(&old, b"CRX").content_sha256, None);
+    assert_eq!(resolve(&RefLocator::Purl(old)), None);
+
+    for unusable in [
+        answer(id, r#"status="noupdate""#),
+        answer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &served),
+        answer(id, &served.replace("https:", "http:")),
+        answer(id, &served.replace(&sha256, "")),
+        answer(id, &served.replace("2026.1218.1630\"", "latest\"")),
+        "not xml".to_string(),
+    ] {
+        let net = Fixtures::default()
+            .with(&check, unusable.as_bytes())
+            .with(crx, b"CRX");
+        assert!(refusal(&base, &net, &cache).is_some(), "{unusable}");
+    }
+}
+
 #[test]
 fn resolve_comfyui_uses_exact_version_and_refines_latest() {
     let base = "https://api.comfy.org/nodes/comfyui-loopstrip/install";

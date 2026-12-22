@@ -28,9 +28,14 @@ pub(crate) fn is_http_url(url: &str) -> bool {
 
 /// The registry base URL: the PURL's `repository_url` qualifier when it names
 /// a web URL, `default` when it is absent, and `None` for any other scheme.
+///
+/// Callers append the package's path, so a base with a query or fragment is
+/// refused too: it would swallow that path, and the document it names itself
+/// (`https://registry.npmjs.org/evil/-/evil-1.0.0.tgz#`) would be fetched and
+/// filed as the package the PURL names.
 pub(crate) fn repository_base(purl: &Purl, default: &str) -> Option<String> {
     match purl.qualifier("repository_url") {
-        Some(repository) if is_web_scheme(repository) => {
+        Some(repository) if is_web_scheme(repository) && !repository.contains(['?', '#']) => {
             Some(repository.trim_end_matches('/').to_string())
         }
         Some(_) => None,
@@ -125,4 +130,32 @@ pub(crate) fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A base with a query or fragment swallows the package path appended to
+    /// it, so the document it names would be filed as the PURL's package.
+    #[test]
+    fn a_repository_base_cannot_swallow_the_package_path() {
+        let base = |repository: &str| {
+            let purl = Purl::parse("pkg:npm/lodash@4.17.21").unwrap();
+            let purl = purl
+                .with_qualifier("repository_url", Some(repository))
+                .unwrap();
+            repository_base(&purl, "https://registry.npmjs.org")
+        };
+        for swallows in [
+            "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz#",
+            "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz?x=",
+        ] {
+            assert_eq!(base(swallows), None, "{swallows}");
+        }
+        assert_eq!(
+            base("https://npm.example/private/").as_deref(),
+            Some("https://npm.example/private")
+        );
+    }
 }

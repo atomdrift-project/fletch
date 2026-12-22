@@ -97,14 +97,22 @@ pub(crate) fn lookup(
     record.description = hit.description;
     record.homepage = hit.project_url;
     record.downloads_total = hit.total_downloads;
-    // `deprecation` is an object with a `message`/`reasons` when the package
-    // is deprecated, absent otherwise — presence is the signal.
-    record.deprecated = hit.deprecation.map(Deprecation::reason);
     // `owners` is the curated custody set (distinct from free-text
     // `authors`); its size is the maintainer count. Absent → unknown.
     record.maintainers = hit.owners.as_ref().map(|o| count(o.len()));
-    // The search doc carries advisories for the queried package inline.
-    record.vulnerability_count = hit.vulnerabilities.as_ref().map(|v| count(v.len()));
+    // The hit's advisories and deprecation are its latest release's. Another
+    // version's come from its own registration entry: the latest's empty list
+    // would call a pinned vulnerable release clean.
+    if hit
+        .version
+        .as_deref()
+        .is_some_and(|v| same_release(v, &record.version))
+    {
+        // `deprecation` is an object with a `message`/`reasons` when the
+        // package is deprecated, absent otherwise — presence is the signal.
+        record.deprecated = hit.deprecation.map(Deprecation::reason);
+        record.vulnerability_count = hit.vulnerabilities.as_ref().map(|v| count(v.len()));
+    }
 
     // Flatcontainer names the manifest `{id}.nuspec` (only the `.nupkg`
     // carries the version); the version lives in the path segment, normalized.
@@ -264,6 +272,9 @@ fn nuget_registration(
                     .deprecated
                     .take()
                     .or_else(|| ce.deprecation.map(Deprecation::reason));
+                record.vulnerability_count = record
+                    .vulnerability_count
+                    .or_else(|| ce.vulnerabilities.map(|v| count(v.len())));
             }
         }
     }
@@ -277,12 +288,27 @@ fn nuget_registration(
     set_timeline(record, times);
 }
 
+/// The most namespace declarations a `.nuspec` may hold to be parsed. Real
+/// ones have a few.
+const NUSPEC_XMLNS_CAP: usize = 1024;
+
 /// Fold `.nuspec` `<metadata>` provenance into `record`: the `<repository>`
 /// URL+commit (the artifact→source pin) and a `<license type="expression">`
 /// SPDX string. Namespace-agnostic (nuspec schemas vary by tooling version);
 /// matches on local tag names. Leaves fields untouched when the element is
 /// absent, so a manifest without a `<repository>` doesn't erase search facts.
 fn nuget_nuspec(url: &str, bytes: &[u8], record: &mut Registry) {
+    // The XML parser copies every inherited namespace into each element that
+    // declares one of its own, so a megabyte of declarations costs gigabytes.
+    let declared = bytes.windows(5).filter(|w| w == b"xmlns").count();
+    if declared > NUSPEC_XMLNS_CAP {
+        tracing::debug!(
+            url,
+            declared,
+            "NuGet manifest declares too many namespaces; skipping it"
+        );
+        return;
+    }
     let dom = match std::str::from_utf8(bytes).map(roxmltree::Document::parse) {
         Ok(Ok(dom)) => dom,
         Ok(Err(error)) => {
@@ -418,6 +444,7 @@ struct CatalogEntry {
     #[serde(deserialize_with = "non_empty")]
     license_expression: Option<String>,
     deprecation: Option<Deprecation>,
+    vulnerabilities: Option<Vec<IgnoredAny>>,
 }
 
 #[cfg(test)]
@@ -633,6 +660,54 @@ mod tests {
         assert_eq!(r.published_at, None);
         assert_eq!(r.version_removed, Some(true)); // unlisted → the yank analogue
         assert_eq!(r.release_count, Some(1)); // only the listed release is dated
+    }
+
+    /// The search hit describes the latest release: its clean bill of health
+    /// is not a pinned vulnerable version's, nor its deprecation theirs.
+    #[test]
+    fn a_pinned_version_is_not_judged_by_the_latest() {
+        let search = serde_json::json!({"data": [{
+            "id": "Sample.Pkg", "version": "3.0.0",
+            "vulnerabilities": [], "deprecation": {"message": "latest only"},
+            "versions": [{"version": "1.0.0"}, {"version": "2.0.0"}, {"version": "3.0.0"}]
+        }]})
+        .to_string();
+        let index = serde_json::json!({"items": [{"items": [
+            {"catalogEntry": {"version": "1.0.0", "vulnerabilities": [{"severity": "3"}]}},
+            {"catalogEntry": {"version": "2.0.0"}}
+        ]}]})
+        .to_string();
+        let net = Fixtures::default()
+            .with(&search_url("sample.pkg"), search.as_bytes())
+            .with(&registration_url("sample.pkg"), &gzip(&index));
+        for (version, vulnerabilities, deprecated) in [
+            ("1.0.0", Some(1), None),
+            ("2.0.0", None, None),
+            ("3.0.0", Some(0), Some("latest only")),
+        ] {
+            let r = look(&format!("pkg:nuget/Sample.Pkg@{version}"), &net).expect("registry");
+            assert_eq!(r.vulnerability_count, vulnerabilities, "{version}");
+            assert_eq!(r.deprecated.as_deref(), deprecated, "{version}");
+        }
+    }
+
+    /// Each element declaring a namespace gets a copy of every inherited one,
+    /// so a small manifest full of them would cost gigabytes to parse.
+    #[test]
+    fn a_nuspec_of_namespace_declarations_is_not_parsed() {
+        let nuspec = |declarations: usize| {
+            let bindings: String = (0..declarations)
+                .map(|i| format!(" xmlns:a{i}='u'"))
+                .collect();
+            format!("<package{bindings}><repository url='https://github.com/a/b'/></package>")
+        };
+        let repository = |declarations| {
+            let mut record = Registry::new(Ecosystem::Nuget, "p");
+            nuget_nuspec("u", nuspec(declarations).as_bytes(), &mut record);
+            record.repository
+        };
+        assert!(repository(8).is_some());
+        assert_eq!(repository(NUSPEC_XMLNS_CAP + 1), None);
     }
 
     #[test]

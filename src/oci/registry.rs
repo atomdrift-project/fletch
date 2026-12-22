@@ -97,14 +97,14 @@ pub(super) fn pull(
     };
     let (mut manifest, mut digest) = session.manifest(&image.reference)?;
     if let Some(entries) = &manifest.manifests {
+        // As containerd picks: the baseline variant ahead of a newer one
+        // (`v3`), which not every amd64 host runs.
         let entry = entries
             .iter()
-            .find(|entry| {
-                entry
-                    .platform
-                    .as_ref()
-                    .is_some_and(|p| p.os == "linux" && p.architecture == "amd64")
-            })
+            .filter_map(|entry| Some((entry, entry.platform.as_ref()?)))
+            .filter(|(_, platform)| platform.is_linux_amd64())
+            .min_by_key(|(_, p)| !matches!(p.variant.to_ascii_lowercase().as_str(), "" | "v1"))
+            .map(|(entry, _)| entry)
             .ok_or_else(|| FetchError::Refused("no linux/amd64 image in the index".into()))?;
         if Digest::parse(&entry.digest).is_none() {
             return Err(FetchError::Refused(format!(
@@ -270,6 +270,17 @@ struct Descriptor {
 struct Platform {
     os: String,
     architecture: String,
+    variant: String,
+}
+
+impl Platform {
+    /// Whether this is linux/amd64, by any name containerd reads as that.
+    fn is_linux_amd64(&self) -> bool {
+        self.os.eq_ignore_ascii_case("linux")
+            && ["amd64", "x86_64", "x86-64"]
+                .iter()
+                .any(|name| self.architecture.eq_ignore_ascii_case(name))
+    }
 }
 
 /// An image manifest (`layers`) or an index (`manifests`).
@@ -279,6 +290,39 @@ struct Manifest {
     schema_version: u32,
     manifests: Option<Vec<Descriptor>>,
     layers: Option<Vec<Descriptor>>,
+}
+
+/// Whether a manifest reads the same to Go, which container runtimes are
+/// written in: its JSON decoder takes `Layers` for `layers`, the last one
+/// winning, where [`Manifest`] ignores it, so one digest would name two
+/// images. Only the objects whose fields are read here are held to that;
+/// annotations may be spelled at will.
+fn reads_alike_in_go(manifest: &serde_json::Value) -> bool {
+    let exact = |object: &serde_json::Value, fields: &[&str]| {
+        object.as_object().is_none_or(|object| {
+            object.keys().all(|key| {
+                // The two letters outside ASCII that Go folds into it.
+                let folded = key.replace('\u{17f}', "s").replace('\u{212a}', "k");
+                fields.contains(&key.as_str())
+                    || !fields
+                        .iter()
+                        .any(|field| field.eq_ignore_ascii_case(&folded))
+            })
+        })
+    };
+    exact(manifest, &["schemaVersion", "manifests", "layers"])
+        && ["manifests", "layers"]
+            .iter()
+            .filter_map(|list| manifest.get(list)?.as_array())
+            .flatten()
+            .all(|descriptor| {
+                exact(
+                    descriptor,
+                    &["mediaType", "digest", "size", "urls", "platform"],
+                ) && descriptor
+                    .get("platform")
+                    .is_none_or(|platform| exact(platform, &["os", "architecture", "variant"]))
+            })
 }
 
 /// One registry, spoken to anonymously through `net`: the `Authorization`
@@ -438,8 +482,18 @@ impl Session<'_> {
         {
             return Err(mismatch(claimed));
         }
-        let manifest: Manifest = serde_json::from_slice(&resp.bytes)
-            .map_err(|e| FetchError::Refused(format!("malformed manifest: {e}")))?;
+        let malformed = |e| FetchError::Refused(format!("malformed manifest: {e}"));
+        let manifest: Manifest = serde_json::from_slice(&resp.bytes).map_err(malformed)?;
+        if !reads_alike_in_go(&serde_json::from_slice(&resp.bytes).map_err(malformed)?) {
+            return Err(FetchError::Refused(
+                "ambiguous manifest: a field misspelled in case".into(),
+            ));
+        }
+        if manifest.manifests.is_some() && manifest.layers.is_some() {
+            return Err(FetchError::Refused(
+                "ambiguous manifest: both an index and an image".into(),
+            ));
+        }
         if manifest.schema_version != 2 {
             return Err(FetchError::Refused(format!(
                 "unsupported manifest schema {}",
@@ -949,5 +1003,22 @@ mod tests {
         assert!(bearer_challenge(r#"Basic realm="x""#).is_none());
         assert!(bearer_challenge(r#"Bearer realm="unterminated"#).is_none());
         assert!(bearer_challenge("Bearer =x").is_none());
+    }
+
+    #[test]
+    fn a_manifest_go_would_read_otherwise_is_ambiguous() {
+        let alike = |json| reads_alike_in_go(&serde_json::from_str(json).unwrap());
+        assert!(alike(
+            r#"{"schemaVersion":2,"layers":[{"digest":"d","annotations":{"Digest":"x"}}],
+                "annotations":{"Layers":"x"}}"#
+        ));
+        for json in [
+            r#"{"layers":[],"Layers":[]}"#,
+            r#"{"layers":[],"layer\u017f":[]}"#,
+            r#"{"layers":[{"digest":"a","Digest":"b"}]}"#,
+            r#"{"manifests":[{"platform":{"os":"linux","Architecture":"amd64"}}]}"#,
+        ] {
+            assert!(!alike(json), "{json}");
+        }
     }
 }

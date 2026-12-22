@@ -603,4 +603,29 @@ mod tests {
             "no empty or traversing path may reach the output"
         );
     }
+
+    #[test]
+    fn an_index_gives_the_baseline_amd64_image_ahead_of_a_variant() {
+        let image = TestImage::new();
+        let entry = |digest: &str, platform: serde_json::Value| serde_json::json!({"digest": digest, "platform": platform});
+        let newer = sha256(b"newer");
+        let index = |entries: &[serde_json::Value]| {
+            let index = serde_json::json!({"schemaVersion": 2, "manifests": entries}).to_string();
+            image
+                .registry
+                .serve(&image.tag_url(), index.as_bytes(), &[]);
+            export_bytes("docker.io/hello:latest", &image.registry).map(|(_, digest, _)| digest)
+        };
+        let v3 = serde_json::json!({"os": "linux", "architecture": "amd64", "variant": "v3"});
+        let plain = serde_json::json!({"os": "linux", "architecture": "x86_64"});
+        assert_eq!(
+            index(&[entry(&newer, v3.clone()), entry(&image.amd64_digest, plain)]),
+            Ok(image.amd64_digest.clone())
+        );
+        // The only amd64 image there is, is still the one.
+        assert_eq!(
+            index(&[entry(&image.amd64_digest, v3)]),
+            Ok(image.amd64_digest.clone())
+        );
+    }
 }

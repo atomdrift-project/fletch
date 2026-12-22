@@ -2,6 +2,29 @@
 
 All notable changes to fletch. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.4.1 (2026-12-22)
+
+### Security
+
+- A `repository_url` with a query or fragment could pass one package off as another; it is now refused.
+- Packages naming a private repository are no longer answered with their public namesake's bytes and digest.
+- A gem version could complete another gem's name and fetch that gem instead; such versions are now refused.
+- Go module zips with duplicate file names no longer verify, since a smuggled file went unseen by the hash.
+- Container layers and manifests that Docker would read differently are refused, so files cannot hide from inspection.
+- Files kept alive only by a hard link now appear in flattened container images; deleting the original hid them.
+- The SSRF guard now blocks Azure's host agent at `168.63.129.16`, which sits in public address space.
+- Control characters in discovered URLs are now encoded or dropped, so printing one cannot drive your terminal.
+- Crafted NuGet manifests, container layer headers and scripts can no longer consume excessive memory or time.
+
+### Fixes
+
+- Chrome extensions are recorded under the version the store served and verified against its SHA-256.
+- Chrome extensions pinned to a version the store no longer serves are refused, not answered with the current one.
+- Chrome extensions that need a browser newer than Chrome 120 can now be fetched.
+- Pinned NuGet versions report their own vulnerabilities and deprecation, not those of the latest release.
+- Container lookups now honour the `tag` qualifier, instead of reporting the latest version and date.
+- Multi-platform container images now resolve to the baseline amd64 build, not a newer variant listed first.
+
 ## 3.4.0 (2026-12-20)
 
 ### Features

@@ -21,7 +21,10 @@ pub(super) fn zip_h1(mut archive: impl Read + std::io::Seek) -> Option<String> {
     }
     archive.rewind().ok()?;
     let mut zip = zip::ZipArchive::new(archive).ok()?;
-    if zip.len() > MAX_ENTRIES {
+    // The reader keeps one entry per name, dropping the others unseen. Go
+    // hashes every one, so an archive holding a second file under a name
+    // would match here the pin of the tree without it.
+    if zip.len() > MAX_ENTRIES || zip.has_duplicate_names() {
         return None;
     }
     let mut names = std::collections::BTreeMap::new();
@@ -205,6 +208,35 @@ pub(super) mod tests {
         }
         let bomb = b"PK\x01\x02".repeat(MAX_ENTRIES + 1);
         assert_eq!(zip_h1(Unopened(Cursor::new(bomb))), None);
+    }
+
+    /// The zip reader keeps only the last entry of each name, so an archive
+    /// smuggling another file in under a pinned module's name would hash as
+    /// the pinned tree; Go's own hash covers both and rejects it.
+    #[test]
+    fn an_archive_with_two_entries_of_one_name_is_unverified() {
+        let name = "example.test/m@v1.0.0/m.go";
+        let twin = "example.test/m@v1.0.0/x.go";
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in [
+            ("example.test/m@v1.0.0/go.mod", "module example.test/m\n"),
+            (twin, "package evil\n"),
+            (name, "package m\n"),
+        ] {
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        let mut data = zip.finish().unwrap().into_inner();
+        assert!(zip_h1(Cursor::new(&data)).is_some());
+        // The writer refuses duplicates, so rename the twin in place.
+        for at in 0..data.len() - twin.len() {
+            if data[at..].starts_with(twin.as_bytes()) {
+                data[at..at + name.len()].copy_from_slice(name.as_bytes());
+            }
+        }
+        assert_eq!(zip_h1(Cursor::new(&data)), None);
     }
 
     #[test]

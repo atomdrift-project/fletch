@@ -33,6 +33,7 @@ fn is_blocked_v4(v4: Ipv4Addr) -> bool {
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments
         || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18.0.0/15
         || o[0] >= 240 // reserved 240.0.0.0/4
+        || o == [168, 63, 129, 16] // Azure's host agent (WireServer), inside public space
 }
 
 /// Whether an IPv6 address must not be fetched.
@@ -233,6 +234,7 @@ mod tests {
             "172.16.0.1",
             "192.168.1.1",
             "169.254.169.254", // cloud metadata
+            "168.63.129.16",   // Azure WireServer
             "100.64.0.1",      // CGNAT
             "0.0.0.0",
             "240.0.0.1",

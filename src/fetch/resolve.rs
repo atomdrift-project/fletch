@@ -17,6 +17,7 @@ use super::transport::{Fetch, FetchError};
 use crate::ecosystem::Coordinates;
 use crate::ecosystem::arch::{resolve_arch_current, resolve_aur};
 use crate::ecosystem::cargo::cargo_artifacts;
+use crate::ecosystem::chrome::{chrome_artifact, update_service};
 use crate::ecosystem::comfyui::resolve_comfyui;
 use crate::ecosystem::composer::resolve_composer;
 use crate::ecosystem::container::resolve_oci_ref;
@@ -183,16 +184,20 @@ pub(super) fn rules(typ: &str) -> Rules {
         ),
         "maven" => (None, derived(maven_url)),
         // `chrome-extension` is the ratified purl-spec spelling of the type.
-        // The CRX download service redirects to the current packed extension;
-        // the id is the last path segment (a slug may precede it).
+        // The store serves only an extension's current release: online, its
+        // update service names the version and digest; offline, a pin has no
+        // URL that is sure to be that version.
         "chrome" | "chrome-extension" => (
             None,
-            derived(|c| {
-                let id = c.path().rsplit('/').next().unwrap_or(c.path());
-                Some(format!(
-                    "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120&acceptformat=crx2,crx3&x=id%3D{id}%26installsource%3Dondemand%26uc"
-                ))
-            }),
+            Artifact::Either {
+                derive: |c| {
+                    c.version()
+                        .is_none()
+                        .then(|| update_service(c.encoded_name(), "redirect"))
+                },
+                list: |c, net, cache| chrome_artifact(c, net, cache).map(|a| vec![a]),
+                listed: |_| true,
+            },
         ),
         "clawhub" => (None, derived(|c| Some(clawhub_url(c)))),
         // Open VSX and the VS Code Marketplace publish the exact `.vsix` URL
@@ -252,6 +257,45 @@ pub(super) fn on_crates_io(purl: &Purl) -> bool {
     purl.qualifier("repository_url").is_none_or(is_crates_io)
 }
 
+/// Whether `purl` names a repository its type's resolver would not read: the
+/// resolver knows only the public registry, whose bytes are no answer for a
+/// package of another's (`pkg:maven/…?repository_url=https://evil.test`), and
+/// would vouch for it with the public namesake's digest. Judged by host
+/// alone, since nothing is built on the URL.
+fn names_foreign_repository(purl: &Purl) -> bool {
+    let Some(url) = purl.qualifier("repository_url") else {
+        return false;
+    };
+    let host = match purl.typ() {
+        // These resolvers read the qualifier themselves.
+        "npm" | "pypi" | "cargo" | "gem" | "golang" | "oci" | "docker" | "vscode"
+        | "vscode-extension" => return false,
+        "github" => "github.com",
+        "clawhub" => "clawhub.ai",
+        "chrome" | "chrome-extension" => "chromewebstore.google.com",
+        "firefox" => "addons.mozilla.org",
+        "comfyui" => "registry.comfy.org",
+        "dify" => "marketplace.dify.ai",
+        "openvsx" => "open-vsx.org",
+        "aur" => "aur.archlinux.org",
+        typ => return !crate::registry::is_public_host_of(typ, url),
+    };
+    !url_host_is(url, host)
+}
+
+/// Refuse a PURL that [`names_foreign_repository`].
+fn refuse_foreign_repository(purl: &Purl) -> Result<(), ResolveError> {
+    if names_foreign_repository(purl) {
+        return Err(refused(
+            purl,
+            "repository_url",
+            Unresolved::Unsupported,
+            "names a repository this type's resolver does not read",
+        ));
+    }
+    Ok(())
+}
+
 fn npm_url(c: &Coordinates<'_>) -> Option<String> {
     let version = c.encoded_version()?;
     let name = c.path().replace("%40", "@");
@@ -284,8 +328,14 @@ fn golang_url(c: &Coordinates<'_>) -> Option<String> {
     ))
 }
 
+/// RubyGems serves every gem from one flat directory, `{name}-{version}.gem`,
+/// so the version must look like one: `rails` at `html-sanitizer-1.6.0` would
+/// otherwise fetch the gem `rails-html-sanitizer` and file it as `rails`.
 fn gem_url(c: &Coordinates<'_>) -> Option<String> {
     let version = c.encoded_version()?;
+    if !is_gem_version(c.version()?) {
+        return None;
+    }
     let repository = repository_base(c.purl(), "https://rubygems.org")?;
     let suffix = match c.purl().qualifier("platform") {
         None | Some("ruby") => String::new(),
@@ -296,6 +346,19 @@ fn gem_url(c: &Coordinates<'_>) -> Option<String> {
         "{repository}/downloads/{}-{version}{suffix}.gem",
         c.path()
     ))
+}
+
+/// Whether `version` reads as a gem's version rather than as the rest of a
+/// longer gem name and its version (`2fa-1.0`, for the gem `foo-2fa`): it
+/// opens with a digit, a hyphen first opens a word (a prerelease `beta.1`, a
+/// platform `x86_64-linux`), and no later field is a dotted number.
+fn is_gem_version(version: &str) -> bool {
+    let digit = |field: &str| field.starts_with(|c: char| c.is_ascii_digit());
+    let mut fields = version.split('-');
+    fields.next().is_some_and(digit)
+        && fields
+            .enumerate()
+            .all(|(i, field)| !digit(field) || (i > 0 && !field.contains('.')))
 }
 
 /// Maven Central lays the dotted group id out as path segments. `type` and
@@ -539,6 +602,7 @@ fn locate(purl: &Purl, online: Online<'_>) -> Result<Located, ResolveError> {
 /// [`locate`] through the ecosystem's [`rules`].
 fn locate_artifact(c: &Coordinates<'_>, online: Online<'_>) -> Result<Located, ResolveError> {
     let purl = c.purl();
+    refuse_foreign_repository(purl)?;
     match (&rules(purl.typ()).artifact, online) {
         (Artifact::Oci, _) => resolve_oci_ref(purl)
             .map(|url| Located::at(purl.clone(), url))
@@ -786,6 +850,7 @@ fn purl_artifacts(
                 "no registry listing",
             ));
         };
+        refuse_foreign_repository(purl)?;
         listed(&coordinates(purl)?, list, net, cache)?
     };
     Ok(listing(purl, candidates))
@@ -1380,5 +1445,52 @@ pub(super) mod tests {
             target(&RefLocator::Purl(purl.into()), &net, &BlobCache::disabled()),
             Err(ResolveError::Failed(_))
         ));
+    }
+
+    /// A resolver that reads only the public registry has no answer for a
+    /// PURL naming another one: its namesake's bytes would vouch for it.
+    #[test]
+    fn a_foreign_repository_is_never_answered_by_the_public_registry() {
+        let offline = |purl: String| resolve(&RefLocator::Purl(purl));
+        for (purl, own) in [
+            (
+                "pkg:maven/com.google.guava/guava@32.1.3-jre",
+                "https://repo1.maven.org/maven2",
+            ),
+            (
+                "pkg:nuget/Newtonsoft.Json@13.0.1",
+                "https://api.nuget.org/v3/index.json",
+            ),
+            ("pkg:github/owner/repo@v1", "https://github.com/owner/repo"),
+            ("pkg:clawhub/owner/skill@1.0.0", "https://clawhub.ai"),
+        ] {
+            assert!(offline(purl.into()).is_some(), "{purl}");
+            assert!(
+                offline(format!("{purl}?repository_url={own}")).is_some(),
+                "{purl} {own}"
+            );
+            let foreign = format!("{purl}?repository_url=https://evil.test/m2");
+            assert_eq!(offline(foreign), None, "{purl}");
+        }
+    }
+
+    #[test]
+    fn a_gem_version_cannot_finish_another_gems_name() {
+        let offline = |purl: &str| resolve(&RefLocator::Purl(purl.into()));
+        for purl in [
+            "pkg:gem/rails@html-sanitizer-1.6.0",
+            "pkg:gem/foo@2fa-1.0",
+            "pkg:gem/foo@2-bar-1.0",
+        ] {
+            assert_eq!(offline(purl), None, "{purl}");
+        }
+        for purl in [
+            "pkg:gem/rails@7.1.0.beta1",
+            "pkg:gem/demo@2.0.0-beta.1",
+            "pkg:gem/nokogiri@1.16.0-x86_64-linux",
+            "pkg:gem/ffi@1.16.0-x86_64-darwin-21",
+        ] {
+            assert!(offline(purl).is_some(), "{purl}");
+        }
     }
 }

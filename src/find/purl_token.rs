@@ -112,6 +112,7 @@ pub(super) fn pm_token_locator(eco: Eco, tok: &str) -> Option<RefLocator> {
     // parentheses, braces and backslashes are shell or code syntax a word
     // kept, never part of a package name.
     if tok.contains(['?', '#', '%', '&', '"', '\'', '(', ')', '{', '}', '\\'])
+        || tok.contains(char::is_control)
         || !looks_like_package(eco, tok)
     {
         return None;

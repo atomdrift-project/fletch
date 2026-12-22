@@ -153,9 +153,12 @@ pub(crate) fn lookup(
 ) -> Result<Registry, RegistryError> {
     let repo = oci_repository(c.path(), c.purl().qualifier("repository_url"))?;
     let (host, image) = split_reference(&repo).ok_or(RegistryError::UnsafeCoordinate)?;
+    // The release asked for, as [`resolve_oci_ref`] reads it: `pkg:oci` puts a
+    // tag in its qualifier.
+    let requested = c.version().or_else(|| c.purl().qualifier("tag"));
     let mut record = match MetadataApi::of(host) {
         Some(MetadataApi::DockerHub) => docker_hub(&repo, image, net, cache)?,
-        Some(MetadataApi::Quay) => quay(&repo, image, c.version().is_none(), net, cache)?,
+        Some(MetadataApi::Quay) => quay(&repo, image, requested.is_none(), net, cache)?,
         None => {
             tracing::debug!(
                 host = %host.escape_debug(),
@@ -164,7 +167,7 @@ pub(crate) fn lookup(
             return Err(RegistryError::OffRegistry);
         }
     };
-    if let Some(version) = c.version() {
+    if let Some(version) = requested {
         record.version = version.to_string();
         record.published_at = None;
     }
@@ -343,6 +346,21 @@ mod tests {
         );
         let r = look("pkg:oci/nginx@sha256:abc123", &net).expect("registry");
         assert_eq!(r.version, "sha256:abc123");
+        assert_eq!(r.published_at, None);
+    }
+
+    /// `pkg:oci` names its tag in a qualifier, which is as much a requested
+    /// release as a version is.
+    #[test]
+    fn a_tag_qualifier_is_the_version_asked_for_and_undated() {
+        let doc = serde_json::json!({"name": "nginx", "last_updated": "2026-06-01T10:00:00Z"})
+            .to_string();
+        let net = Fixtures::default().with(
+            "https://hub.docker.com/v2/repositories/library/nginx",
+            doc.as_bytes(),
+        );
+        let r = look("pkg:oci/nginx?tag=1.0", &net).expect("registry");
+        assert_eq!(r.version, "1.0");
         assert_eq!(r.published_at, None);
     }
 
