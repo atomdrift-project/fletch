@@ -2,6 +2,7 @@
 //! host guard, and the DNS resolver that enforces them on every hop.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 
 use crate::fetch::transport::FetchError;
 
@@ -84,12 +85,49 @@ fn is_blocked_v6(v6: Ipv6Addr) -> bool {
         || (s[0] == 0x3fff && s[1] < 0x1000) // documentation 3fff::/20
 }
 
+/// Whether an address is one people give their own servers: private, CGNAT
+/// (which overlay networks such as Tailscale number from), loopback or
+/// unique-local. All that trusting a host admits of what [`is_blocked_ip`]
+/// refuses: no server a user names lives at a link-local (cloud metadata),
+/// reserved or multicast address.
+fn is_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
+/// The one host, if any, that may be at an internal address, because the user
+/// named it themselves. Trust is by name and covers no other host: whatever
+/// that server redirects to is held to public addresses like the rest.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrustedHost(Option<Arc<str>>);
+
+impl TrustedHost {
+    pub(crate) fn new(host: &str) -> Self {
+        Self(Some(host.into()))
+    }
+
+    /// Whether `host` may be reached at `ip`.
+    fn admits(&self, host: &str, ip: IpAddr) -> bool {
+        !is_blocked_ip(ip)
+            || (is_internal_ip(ip)
+                && self
+                    .0
+                    .as_deref()
+                    .is_some_and(|trusted| trusted.eq_ignore_ascii_case(host)))
+    }
+}
+
 /// reqwest DNS resolver that resolves a host and returns only its globally
-/// routable addresses, refusing the lookup if none remain. Installed on the
+/// routable addresses (and a [`TrustedHost`]'s internal ones), refusing the lookup if none remain. Installed on the
 /// client, it runs for the initial request *and every redirect hop*, so an
 /// attacker can't redirect into the internal network or DNS-rebind.
 #[derive(Debug)]
-pub(crate) struct SafeResolver;
+pub(crate) struct SafeResolver(pub(crate) TrustedHost);
 
 /// [`SafeResolver`]'s refusal. A type of its own so `map_send_err` can pick
 /// it out of reqwest's error chain, where it sits beside ordinary connect
@@ -102,6 +140,7 @@ impl reqwest::dns::Resolve for SafeResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         type BoxError = Box<dyn std::error::Error + Send + Sync>;
         let host = name.as_str().to_string();
+        let trusted = self.0.clone();
         Box::pin(async move {
             // getaddrinfo blocks, and the blocking client drives every request
             // on one runtime thread, so resolve off it as reqwest's own
@@ -112,20 +151,22 @@ impl reqwest::dns::Resolve for SafeResolver {
                     .await
                     .map_err(BoxError::from)?
                     .map_err(BoxError::from)?;
-            let safe = public_addresses(host, resolved).map_err(BoxError::from)?;
+            let safe = admitted_addresses(host, resolved, &trusted).map_err(BoxError::from)?;
             Ok(Box::new(safe.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
 
-/// The globally routable subset of `host`'s resolved addresses, or a refusal
+/// The subset of `host`'s resolved addresses it may be reached at, or a refusal
 /// when none remain. The resolver's whole policy, apart from the lookup.
-fn public_addresses(
+fn admitted_addresses(
     host: String,
     resolved: impl IntoIterator<Item = SocketAddr>,
+    trusted: &TrustedHost,
 ) -> Result<Vec<SocketAddr>, NonPublicHost> {
-    let (safe, blocked): (Vec<SocketAddr>, Vec<SocketAddr>) =
-        resolved.into_iter().partition(|a| !is_blocked_ip(a.ip()));
+    let (safe, blocked): (Vec<SocketAddr>, Vec<SocketAddr>) = resolved
+        .into_iter()
+        .partition(|a| trusted.admits(&host, a.ip()));
     if safe.is_empty() {
         tracing::warn!(
             target: "ssrf",
@@ -167,7 +208,12 @@ const BAD_PORTS: &[u16] = &[
 /// SSRF resolver guards hostname targets; a bare IP must be checked directly).
 /// Allowing plain http relaxes the scheme only: the port and address checks
 /// and the resolver apply to an http target exactly as to an https one.
-pub(crate) fn guard_host(url: &reqwest::Url, plain_http: bool) -> Result<(), FetchError> {
+/// `trusted` may be a bare internal IP, as it may resolve to one.
+pub(crate) fn guard_host(
+    url: &reqwest::Url,
+    plain_http: bool,
+    trusted: &TrustedHost,
+) -> Result<(), FetchError> {
     let refuse = |reason: String| {
         tracing::debug!(target: "ssrf", host = url.host_str(), reason, "refused");
         Err(FetchError::Refused(reason))
@@ -187,13 +233,13 @@ pub(crate) fn guard_host(url: &reqwest::Url, plain_http: bool) -> Result<(), Fet
     }
     // The URL parser has already turned every IPv4 spelling a browser
     // accepts (`0x7f.1`, `2130706433`, a trailing dot) into `Host::Ipv4`.
-    let blocked = match url.host() {
+    let ip = match url.host() {
         None => return refuse("missing host".into()),
-        Some(url::Host::Ipv4(ip)) => is_blocked_v4(ip),
-        Some(url::Host::Ipv6(ip)) => is_blocked_v6(ip),
-        Some(url::Host::Domain(_)) => false,
+        Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+        Some(url::Host::Domain(_)) => None,
     };
-    if blocked {
+    if ip.is_some_and(|ip| !trusted.admits(url.host_str().unwrap_or_default(), ip)) {
         tracing::warn!(target: "ssrf", host = url.host_str(), "refused a non-public address");
         return Err(FetchError::Refused(format!(
             "non-public host: {}",
@@ -210,20 +256,70 @@ mod tests {
     #[test]
     fn a_host_keeps_only_its_public_addresses() {
         let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
-        let refused = public_addresses(
+        let refused = admitted_addresses(
             "rebind.test".into(),
             [addr("127.0.0.1:0"), addr("[fd00::1]:0")],
+            &TrustedHost::default(),
         )
         .unwrap_err();
         assert_eq!(refused.to_string(), "refused non-public host: rebind.test");
         assert_eq!(
-            public_addresses(
+            admitted_addresses(
                 "mixed.test".into(),
-                [addr("10.0.0.1:0"), addr("93.184.215.14:0")]
+                [addr("10.0.0.1:0"), addr("93.184.215.14:0")],
+                &TrustedHost::default(),
             )
             .unwrap(),
             vec![addr("93.184.215.14:0")]
         );
+    }
+
+    /// Trust admits the addresses a self-hosted server has, and still none
+    /// that only an attacker would aim a name at.
+    #[test]
+    fn a_trusted_host_may_be_internal_but_not_link_local() {
+        let trusted = TrustedHost::new("Registry.test");
+        let admits = |host: &str, ip: &str| trusted.admits(host, ip.parse().expect("ip"));
+        for ip in [
+            "10.0.0.5",
+            "192.168.1.1",
+            "100.95.17.52", // Tailscale
+            "127.0.0.1",
+            "::1",
+            "fd00::1",
+        ] {
+            assert!(admits("registry.test", ip), "{ip} should be admitted");
+            for other in ["registry.test.evil.test", "sub.registry.test", "test", ""] {
+                assert!(!admits(other, ip), "{other} at {ip} should be refused");
+            }
+        }
+        assert!(admits("other.test", "93.184.215.14"));
+        for ip in [
+            "169.254.169.254",
+            "168.63.129.16",
+            "0.0.0.0",
+            "224.0.0.1",
+            "240.0.0.1",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "2002:a9fe:a9fe::",
+        ] {
+            assert!(!admits("registry.test", ip), "{ip} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_trusted_literal_ip_passes_the_guard_and_no_other_does() {
+        let guard = |url: &str, trusted: &str| {
+            let url = reqwest::Url::parse(url).expect("url");
+            guard_host(&url, false, &TrustedHost::new(trusted)).is_ok()
+        };
+        assert!(guard("https://192.168.1.5/x", "192.168.1.5"));
+        assert!(guard("https://[fd00::1]/x", "[fd00::1]"));
+        assert!(!guard("https://192.168.1.6/x", "192.168.1.5"));
+        assert!(!guard("https://169.254.169.254/x", "169.254.169.254"));
+        assert!(!guard("https://192.168.1.5:25/", "192.168.1.5"), "bad port");
+        assert!(!guard("http://192.168.1.5/", "192.168.1.5"), "plain http");
     }
 
     #[test]
@@ -313,11 +409,21 @@ mod tests {
         ] {
             let parsed = reqwest::Url::parse(url).expect("url");
             assert!(
-                matches!(guard_host(&parsed, false), Err(FetchError::Refused(_))),
+                matches!(
+                    guard_host(&parsed, false, &TrustedHost::default()),
+                    Err(FetchError::Refused(_))
+                ),
                 "{url} ({parsed}) should be refused"
             );
         }
-        let ok = |url: &str| guard_host(&reqwest::Url::parse(url).expect("url"), false).is_ok();
+        let ok = |url: &str| {
+            guard_host(
+                &reqwest::Url::parse(url).expect("url"),
+                false,
+                &TrustedHost::default(),
+            )
+            .is_ok()
+        };
         assert!(!ok("http://example.com/"));
         assert!(ok("https://example.com/"));
         assert!(ok("https://example.com:8443/"));
@@ -332,7 +438,14 @@ mod tests {
 
     #[test]
     fn plain_http_relaxes_the_scheme_and_nothing_else() {
-        let allowed = |url: &str| guard_host(&reqwest::Url::parse(url).expect("url"), true).is_ok();
+        let allowed = |url: &str| {
+            guard_host(
+                &reqwest::Url::parse(url).expect("url"),
+                true,
+                &TrustedHost::default(),
+            )
+            .is_ok()
+        };
         assert!(allowed("http://example.com/stage.js"));
         assert!(allowed("http://93.184.215.14/18/stage.js"));
         assert!(!allowed("http://198.51.100.7/"), "documentation range");

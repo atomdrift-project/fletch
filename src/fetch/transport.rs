@@ -14,7 +14,7 @@ use reqwest::header::HeaderMap;
 
 use crate::fetch::BlobCache;
 use crate::fetch::breaker::Breaker;
-use crate::fetch::ssrf::{NonPublicHost, SafeResolver, guard_host};
+use crate::fetch::ssrf::{NonPublicHost, SafeResolver, TrustedHost, guard_host};
 use crate::fetch::unanswered::Unanswered;
 
 /// Default per-fetch byte ceiling — a single response is abandoned past this
@@ -436,6 +436,8 @@ fn retry_get_send<T>(
 #[derive(Debug)]
 pub struct HttpFetch {
     client: reqwest::blocking::Client,
+    /// The host allowed an internal address; see [`Self::trusting`].
+    trusted: TrustedHost,
     /// The longest wait for a response to begin, or for its next bytes.
     timeout: Duration,
     /// A response is abandoned past this many bytes.
@@ -463,6 +465,21 @@ impl HttpFetch {
     /// for each next part of its body, and no longer than that to connect. A
     /// large body that keeps arriving is not cut short by it.
     pub fn with_timeout(timeout: Duration) -> Result<Self, FetchError> {
+        Self::build(timeout, TrustedHost::default())
+    }
+
+    /// [`Self::new`], allowed to reach `host` — a DNS name or IP address as a
+    /// URL spells it, without a port — at a private, CGNAT, loopback or
+    /// unique-local address: a self-hosted server. Only for a host the user
+    /// named themselves, never one read from a scanned file or a response.
+    /// Every other host is held to public addresses, those `host` redirects to
+    /// included, and link-local ones (cloud metadata) are refused even to
+    /// `host`.
+    pub fn trusting(host: &str) -> Result<Self, FetchError> {
+        Self::build(SEND_TIMEOUT, TrustedHost::new(host))
+    }
+
+    fn build(timeout: Duration, trusted: TrustedHost) -> Result<Self, FetchError> {
         let client = reqwest::blocking::Client::builder()
             .user_agent("fletch")
             .timeout(timeout)
@@ -473,11 +490,12 @@ impl HttpFetch {
             .no_proxy()
             // We follow redirects by hand (per-hop scheme check + chain).
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SafeResolver))
+            .dns_resolver(Arc::new(SafeResolver(trusted.clone())))
             .build()
             .map_err(|e| FetchError::Transport(format!("http client: {e}")))?;
         Ok(Self {
             client,
+            trusted,
             timeout,
             max_bytes: DEFAULT_MAX_FETCH_BYTES,
             backoff: Backoff::default(),
@@ -560,7 +578,7 @@ impl HttpFetch {
                 return Err(FetchError::Timeout);
             }
             // Re-checked on every hop, so a redirect can't escape the floor.
-            guard_host(&current, request.plain_http)?;
+            guard_host(&current, request.plain_http, &self.trusted)?;
             let left_origin = chain.hop(&current);
             let host = current.host_str().unwrap_or_default().to_string();
             let mut req = self.client.get(current.clone());
@@ -674,7 +692,7 @@ impl HttpFetch {
         let target =
             reqwest::Url::parse(request.url).map_err(|e| FetchError::Transport(e.to_string()))?;
         let limit = self.body_limit(request, &target);
-        guard_host(&target, request.plain_http)?;
+        guard_host(&target, request.plain_http, &self.trusted)?;
         let host = target.host_str().unwrap_or_default().to_string();
         let token = self.github_token(request, false);
         let authenticated = token.is_some()
@@ -1437,6 +1455,44 @@ mod tests {
                 other => panic!("localhost should be refused by the resolver, got {other:?}"),
             }
         }
+    }
+
+    /// A loopback server stands in for a self-hosted one. Trusted by the name
+    /// it is asked for it answers, and its redirect to another internal host is
+    /// refused; trusting some other name leaves it refused itself.
+    #[test]
+    fn only_the_trusted_host_may_be_internal() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = server.local_addr().expect("address").port();
+        let url = format!("http://127.0.0.1:{port}/v2/");
+        let answers = std::thread::spawn(move || {
+            for reply in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".to_string(),
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/x\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            ] {
+                let (mut stream, _) = server.accept().expect("accept");
+                let mut request = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut request).expect("request");
+                std::io::Write::write_all(&mut stream, reply.as_bytes()).expect("reply");
+            }
+        });
+        let send = |trusted| {
+            HttpFetch::trusting(trusted)
+                .expect("client")
+                .send(&Request::get(&url).plain_http())
+        };
+        let other = send("registry.test");
+        assert!(matches!(other, Err(FetchError::Refused(_))), "{other:?}");
+        assert_eq!(send("127.0.0.1").expect("trusted").bytes, b"hi");
+        let redirected = send("127.0.0.1");
+        assert!(
+            matches!(&redirected, Err(FetchError::Refused(why)) if why.contains("localhost")),
+            "{redirected:?}"
+        );
+        answers.join().expect("server");
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
