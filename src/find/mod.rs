@@ -18,6 +18,7 @@ mod builtins;
 mod found;
 mod glib;
 mod js;
+mod markdown;
 mod purl_token;
 mod ruby;
 mod script_vars;
@@ -160,6 +161,11 @@ pub fn references(parsed: &ParsedFile<'_>) -> Discovery {
                 urls::urls(text, Lang::PowerShell.label(), &mut found);
                 urls::bare_fetch_urls(text, Lang::PowerShell, &mut found);
             }
+        }
+        FileType::Markdown
+            if filefacts::values::basename(values).is_some_and(markdown::is_instructions) =>
+        {
+            markdown::scan(&mut found);
         }
         FileType::SystemdService => {
             shell_vars::scan_systemd_exec_lines(parsed, &mut found);

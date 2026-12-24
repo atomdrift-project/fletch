@@ -483,7 +483,7 @@ struct Invocation {
     eco: Eco,
     /// Where its arguments start.
     args: usize,
-    /// Whether it is a one-shot runner (`npx`, `uvx`, `pnpm dlx`, `pipx run`,
+    /// Whether it is a one-shot runner (`npx`, `uvx`, `pnpm dlx`, `npm exec`, `pipx run`,
     /// `deno run`), which runs one package and passes it the rest as
     /// arguments.
     runner: bool,
@@ -518,7 +518,7 @@ fn invocation(toks: &[&str]) -> Option<Invocation> {
         let runner = match eco {
             Eco::Npm | Eco::Pypi => {
                 matches!(tool_name(tok), "npx" | "bunx" | "uvx")
-                    || matches!(*verb, "dlx" | "x" | "run")
+                    || matches!(*verb, "dlx" | "exec" | "x" | "run")
             }
             Eco::Deno => *verb == "run",
             _ => false,
@@ -642,7 +642,7 @@ const fn value_options(eco: Eco) -> &'static [&'static str] {
             "--registry", "--prefix", "--cache", "--cwd", "--userconfig", "--loglevel",
             "--platform", "--arch", "--target", "--tag", "--workspace", "-w", "--omit",
             "--include", "--dir", "-C", "--filter", "-F", "--modules-folder",
-            "--network-timeout", "--backend", "--call", "-c",
+            "--network-timeout", "--backend", "--call", "-c", "--pack-destination",
         ],
         Eco::Pypi => &[
             "-r", "--requirement", "-c", "--constraint", "-i", "--index-url",
@@ -653,7 +653,7 @@ const fn value_options(eco: Eco) -> &'static [&'static str] {
             "--config-settings", "--only-binary", "--no-binary", "--proxy", "--retries",
             "--timeout", "--exists-action", "--cert", "--client-cert", "--report", "--index",
             "--default-index", "-G", "--group", "--extra", "--optional", "--source", "-E",
-            "--extras", "--pip-args", "--suffix", "--spec",
+            "--extras", "--pip-args", "--suffix", "--spec", "-d", "--dest", "-w", "--wheel-dir",
         ],
         Eco::Deno => &[
             "-c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed",
@@ -803,7 +803,7 @@ fn match_pm(toks: &[&str]) -> Result<(Eco, usize), usize> {
             i = options(Eco::Pypi, i + 1);
         }
         match toks.get(i) {
-            Some(&"install") => Ok((Eco::Pypi, i + 1)),
+            Some(&("install" | "download" | "wheel")) => Ok((Eco::Pypi, i + 1)),
             _ => Err(i),
         }
     };
@@ -826,7 +826,10 @@ fn match_pm(toks: &[&str]) -> Result<(Eco, usize), usize> {
         // it; the package follows immediately.
         "npx" | "bunx" => Ok((Eco::Npm, 1)),
         "uvx" => Ok((Eco::Pypi, 1)),
-        "npm" | "pnpm" | "yarn" | "bun" => match rest {
+        // `npm exec` is `npx`, and `npm pack <name>` downloads without
+        // installing. The other managers' `exec` and `pack` stay local.
+        "npm" => after(Eco::Npm, &["install", "i", "add", "exec", "x", "pack"]),
+        "pnpm" | "yarn" | "bun" => match rest {
             ["global", "add", ..] => Ok((Eco::Npm, 3)),
             _ => after(Eco::Npm, &["install", "i", "add", "a", "dlx", "x"]),
         },
@@ -845,7 +848,7 @@ fn match_pm(toks: &[&str]) -> Result<(Eco, usize), usize> {
         "deno" => after(Eco::Deno, &["install", "add", "cache", "run"]),
         "go" => after(Eco::Golang, &["get", "install"]),
         "cargo" => after(Eco::Cargo, &["install", "add", "binstall"]),
-        "gem" => after(Eco::Gem, &["install"]),
+        "gem" => after(Eco::Gem, &["install", "fetch"]),
         "bundle" | "bundler" => after(Eco::Gem, &["add"]),
         "conda" | "mamba" | "micromamba" => after(Eco::Conda, &["install"]),
         "composer" => match rest {
@@ -939,6 +942,30 @@ mod tests {
                     "apt-get".to_owned()
                 ),
                 (r#"Purl("pkg:npm/left-pad")"#.to_owned(), "npm".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_package_fetched_without_installing_it_is_named() {
+        let found = sorted(
+            "npm pack --silent graph-warm@1.0.0 --pack-destination /tmp/x\n\
+             npm exec --yes -- css-check@2 src local-file\n\
+             pip download -q --no-deps -d /tmp/y rules-check==1.2\n\
+             pip wheel -w out wheel-check\n\
+             gem fetch rake-check\n\
+             npm pack\nnpm pack ./local\nyarn pack --out a.tgz\n\
+             pnpm exec eslint\nyarn exec tsc\npip wheel .\n",
+            "x.sh",
+        );
+        assert_eq!(
+            found,
+            [
+                "pkg:gem/rake-check",
+                "pkg:npm/css-check@2",
+                "pkg:npm/graph-warm@1.0.0",
+                "pkg:pypi/rules-check@1.2",
+                "pkg:pypi/wheel-check",
             ]
         );
     }
