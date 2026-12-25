@@ -128,6 +128,8 @@ fletch = { path = ".", features = ["test-util"] }
 # upstream tree-sitter release carries the illumos fix.
 [patch.crates-io]
 # Inherited from a sibling by update-deps: [patch] applies only in the root.
+xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
+# Inherited from a sibling by update-deps: [patch] applies only in the root.
 regex-syntax = { git = "https://github.com/tstromberg/regex" }
 tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash" }
 tree-sitter = { git = "https://github.com/tstromberg/tree-sitter" }
