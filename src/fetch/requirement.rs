@@ -60,7 +60,7 @@ impl Grammar {
     }
 
     /// The registry document listing `name`'s releases.
-    fn document(self, purl: &Purl, name: &str) -> Option<String> {
+    pub(super) fn document(self, purl: &Purl, name: &str) -> Option<String> {
         match self {
             Self::Npm => repository_base(purl, "https://registry.npmjs.org")
                 .map(|repository| format!("{repository}/{}", npm_registry_name(name))),
@@ -121,6 +121,16 @@ impl Grammar {
                 .unwrap_or_default(),
         }
     }
+}
+
+/// The versions a package's `doc` lists, less those withdrawn.
+pub(super) fn live_versions(grammar: Grammar, doc: &serde_json::Value) -> Vec<String> {
+    grammar
+        .releases(doc)
+        .into_iter()
+        .filter(|release| !release.yanked)
+        .map(|release| release.version.to_owned())
+        .collect()
 }
 
 impl Range {

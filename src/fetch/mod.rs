@@ -9,6 +9,7 @@
 //!
 //! - [`resolve()`] and [`resolve_artifacts`] map a locator to its artifact URL
 //!   and the registry's artifact variants, through one per-ecosystem table.
+//! - [`previous_version`] names the release before a release.
 //! - [`fetch_ref`] fetches, verifies and records one reference.
 //! - [`fetch_references`] fetches a file's references concurrently under a
 //!   run-wide [`FetchBudget`].
@@ -26,6 +27,7 @@ mod coverage;
 pub(crate) mod digest;
 mod go_hash;
 mod http_log;
+mod previous;
 mod record;
 mod requirement;
 mod resolve;
@@ -49,6 +51,7 @@ pub(crate) use coordinate::{
     safe_filename_part, safe_purl_coordinates, url_host_is,
 };
 pub use coverage::{CandidateSource, Coverage};
+pub use previous::previous_version;
 pub use record::{FetchRecord, Outcome, Served, Unresolved, fetch_ref};
 pub use requirement::{prefer_lock_pin, resolve_declared_reference};
 pub(crate) use resolve::deterministic_artifacts;

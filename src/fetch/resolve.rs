@@ -21,6 +21,7 @@ use crate::ecosystem::chrome::{chrome_artifact, update_service};
 use crate::ecosystem::comfyui::resolve_comfyui;
 use crate::ecosystem::composer::resolve_composer;
 use crate::ecosystem::container::resolve_oci_ref;
+use crate::ecosystem::debian::debian_artifacts;
 use crate::ecosystem::dify::resolve_dify;
 use crate::ecosystem::firefox::resolve_firefox;
 use crate::ecosystem::gem::gem_artifacts;
@@ -230,6 +231,11 @@ pub(super) fn rules(typ: &str) -> Rules {
             Artifact::Api(|c, net, cache| Ok((None, aur_snapshot(c, net, cache)))),
         ),
         "alpm" => (None, Artifact::Api(alpm)),
+        // Debian alone keeps every version where it can be asked for.
+        "deb" => (
+            None,
+            Artifact::Listed(|c, net, cache| debian_artifacts(c, net, cache)),
+        ),
         "composer" => (None, Artifact::Api(composer)),
         _ => (None, Artifact::Unsupported),
     };
@@ -504,7 +510,7 @@ fn download_url(purl: &Purl) -> Result<Option<&str>, ResolveError> {
 
 /// The PURL's vetted registry coordinates; refused when one would
 /// restructure a registry URL.
-fn coordinates(purl: &Purl) -> Result<Coordinates<'_>, ResolveError> {
+pub(super) fn coordinates(purl: &Purl) -> Result<Coordinates<'_>, ResolveError> {
     match Coordinates::new(purl) {
         Ok(coordinates) => Ok(coordinates),
         // `Coordinates::new` has one refusal: an unsafe coordinate.

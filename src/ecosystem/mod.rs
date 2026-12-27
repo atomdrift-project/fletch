@@ -15,6 +15,7 @@ pub(crate) mod conda;
 pub(crate) mod container;
 pub(crate) mod cpan;
 pub(crate) mod cran;
+pub(crate) mod debian;
 pub(crate) mod dify;
 pub(crate) mod fedora;
 pub(crate) mod firefox;

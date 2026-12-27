@@ -63,6 +63,7 @@ const REGISTRY_HOSTS: &[&str] = &[
     "quay.io",
     "search.maven.org",
     "snapcraft.io",
+    "snapshot.debian.org",
 ];
 
 /// Redirect-chain cap.
