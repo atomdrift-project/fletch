@@ -137,6 +137,57 @@ impl MetadataApi {
     }
 }
 
+/// Tags listed for a Docker Hub or Quay repository (the registries fletch
+/// queries anonymously). Returns [`RegistryError::OffRegistry`] for any other
+/// registry host.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let repo = oci_repository(c.path(), c.purl().qualifier("repository_url"))?;
+    let (host, image) = split_reference(&repo).ok_or(RegistryError::UnsafeCoordinate)?;
+    match MetadataApi::of(host) {
+        Some(MetadataApi::DockerHub) => {
+            let url = format!("https://hub.docker.com/v2/repositories/{image}/tags?page_size=100");
+            let doc: HubTags = fetch_json(&url, net, cache)?;
+            Ok(doc.results.into_iter().filter_map(|t| t.name).collect())
+        }
+        Some(MetadataApi::Quay) => {
+            let url = format!(
+                "https://quay.io/api/v1/repository/{image}/tag/?limit=100&onlyActiveTags=true"
+            );
+            let doc: QuayTagNames = fetch_json(&url, net, cache)?;
+            Ok(doc.tags.into_iter().filter_map(|t| t.name).collect())
+        }
+        None => Err(RegistryError::OffRegistry),
+    }
+}
+
+/// One page of Docker Hub repository tags.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct HubTags {
+    #[serde(deserialize_with = "null_default")]
+    results: Vec<NamedTag>,
+}
+
+/// One page of Quay repository tags.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct QuayTagNames {
+    #[serde(deserialize_with = "null_default")]
+    tags: Vec<NamedTag>,
+}
+
+/// A named container tag.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct NamedTag {
+    #[serde(deserialize_with = "non_empty")]
+    name: Option<String>,
+}
+
 /// Container-image metadata for the repository [`oci_repository`] names; its
 /// host picks the metadata API. Docker Hub and Quay expose anonymous
 /// repository JSON; any other registry (ghcr.io needs a token dance for a thin

@@ -6,8 +6,8 @@ use serde::Deserialize;
 use crate::ecosystem::{Coordinates, decode, fetch_json, unix_secs};
 use crate::fetch::{
     ArtifactCandidate, ArtifactKind, BlobCache, CachedMeta, Fetch, FetchError, Request,
-    cached_metadata_status, deterministic_artifacts, now, percent_decode, safe_coordinate,
-    sha256_hex, store_metadata,
+    cached_metadata_status, deterministic_artifacts, now, percent_decode, repository_base,
+    safe_coordinate, sha256_hex, store_metadata,
 };
 use crate::purl::Purl;
 use crate::registry::RegistryError;
@@ -203,6 +203,35 @@ pub(crate) fn goproxy_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Every version the Go module proxy lists for `c`, resolving the proxy's
+/// case-sensitive module spelling when talking to `proxy.golang.org` so
+/// lowercased PURLs still find their `/@v/list`.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let repository =
+        repository_base(c.purl(), "https://proxy.golang.org").ok_or(RegistryError::OffRegistry)?;
+    let path = if repository == "https://proxy.golang.org" {
+        match goproxy_canonical_path(c.path(), c.encoded_version(), net, cache) {
+            ProxySpelling::Respelled(respelled) => respelled,
+            ProxySpelling::AsGiven | ProxySpelling::Refused(_) => c.path().to_owned(),
+        }
+    } else {
+        c.path().to_owned()
+    };
+    let module = goproxy_escape(&path);
+    let url = format!("{repository}/{module}/@v/list");
+    let list = cached_metadata_status(&url, &[], net, cache)?;
+    Ok(String::from_utf8_lossy(&list)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Go modules: the module proxy serves a per-version `.info` (and an `@latest`)

@@ -22,6 +22,26 @@ const MAX_DATED_RELEASES: usize = 8;
 /// [`Registry::with_age`] derives.
 const BURST_WINDOW_SECS: u64 = 172_800;
 
+/// Every release tag the WordPress plugin directory lists for `c`.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let slug = c.bare_name(&[])?;
+    let doc: PluginInfo = fetch_json(
+        &format!("https://api.wordpress.org/plugins/info/1.0/{slug}.json"),
+        net,
+        cache,
+    )?;
+    Ok(doc
+        .versions
+        .into_iter()
+        .flat_map(BTreeMap::into_keys)
+        .filter(|v| is_release_tag(v))
+        .collect())
+}
+
 /// Look up the plugin `c` names in the plugin directory: installs, rating, the
 /// author, when the plugin was added, and its recent release timeline.
 ///

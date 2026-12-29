@@ -4,8 +4,30 @@ use filefacts::{Ecosystem, Registry};
 use serde::Deserialize;
 
 use crate::ecosystem::{Coordinates, fetch_json, non_empty, null_default};
-use crate::fetch::{BlobCache, Fetch};
+use crate::fetch::{BlobCache, Fetch, cached_metadata_status};
 use crate::registry::RegistryError;
+
+/// Every version Clojars lists in the artifact's `maven-metadata.xml`.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let (group, artifact) = match c.namespace() {
+        [] => (c.encoded_name().to_owned(), c.encoded_name().to_owned()),
+        _ => {
+            let (g, a) = c.pair()?;
+            (g.replace('.', "/"), a.to_owned())
+        }
+    };
+    let url = format!("https://repo.clojars.org/{group}/{artifact}/maven-metadata.xml");
+    let bytes = cached_metadata_status(&url, &[], net, cache)?;
+    Ok(String::from_utf8_lossy(&bytes)
+        .split("<version>")
+        .skip(1)
+        .filter_map(|rest| Some(rest.split_once("</version>")?.0.trim().to_owned()))
+        .collect())
+}
 
 /// Clojars' artifacts API: lifetime downloads, the SCM link, and the license,
 /// but no publish dates, so `published_at` stays unknown. An artifact is

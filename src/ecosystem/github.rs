@@ -4,8 +4,132 @@ use filefacts::{Ecosystem, Registry};
 use serde::Deserialize;
 
 use crate::ecosystem::{Coordinates, decode, flag, non_empty, unix_secs};
-use crate::fetch::{BlobCache, Fetch, cached_github_api, cached_metadata_status};
+use crate::fetch::{BlobCache, Fetch, cached_github_api, cached_metadata_status, percent_decode};
 use crate::registry::RegistryError;
+
+/// Whether `segment` is a valid GitHub owner or repository name.
+fn is_github_name(segment: &str) -> bool {
+    !matches!(segment, "." | "..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Every release (or tag, when a repository publishes no releases) that GitHub
+/// lists for `c`. Uses the REST API when a token is configured, falling back
+/// to the public Atom feeds (`releases.atom`, then `tags.atom`) so anonymous
+/// callers do not burn the 60 req/hr REST limit.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let (owner, repo) = c.pair()?;
+    if !is_github_name(owner) || !is_github_name(repo) {
+        return Err(RegistryError::UnsafeCoordinate);
+    }
+    if net.has_github_token() {
+        match versions_from_api(owner, repo, net, cache) {
+            Err(RegistryError::Unavailable(error)) => tracing::info!(
+                owner,
+                repo,
+                %error,
+                "GitHub API unavailable; reading the public release feed instead"
+            ),
+            answered => return answered,
+        }
+    }
+    versions_from_atom(owner, repo, net, cache)
+}
+
+/// Releases (excluding drafts) from the REST API, falling back to tags when a
+/// repository has no GitHub Releases.
+fn versions_from_api(
+    owner: &str,
+    repo: &str,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=100");
+    let releases: Vec<Release> = decode(&url, &cached_github_api(&url, net, cache)?)?;
+    let tags: Vec<String> = releases
+        .into_iter()
+        .filter(|r| r.draft != Some(true))
+        .filter_map(|r| r.tag_name)
+        .collect();
+    if !tags.is_empty() {
+        return Ok(tags);
+    }
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/tags?per_page=100");
+    let listed: Vec<Tag> = decode(&url, &cached_github_api(&url, net, cache)?)?;
+    Ok(listed.into_iter().filter_map(|t| t.name).collect())
+}
+
+/// Tags from GitHub's public `releases.atom` feed, falling back to `tags.atom`
+/// when the repository has no releases.
+fn versions_from_atom(
+    owner: &str,
+    repo: &str,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    for kind in ["releases", "tags"] {
+        let url = format!("https://github.com/{owner}/{repo}/{kind}.atom");
+        let bytes = cached_metadata_status(&url, &[], net, cache)?;
+        let feed = std::str::from_utf8(&bytes).map_err(|e| RegistryError::Malformed {
+            url: url.clone(),
+            reason: e.to_string(),
+        })?;
+        let tags = atom_release_tags(feed, owner, repo);
+        if !tags.is_empty() {
+            return Ok(tags);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Extract tag names from `<entry>` links pointing at
+/// `/{owner}/{repo}/releases/tag/{tag}`, verifying the repository matches so a
+/// renamed repo's feed never answers for another repository.
+fn atom_release_tags(feed: &str, owner: &str, repo: &str) -> Vec<String> {
+    let needle = format!("/{owner}/{repo}/releases/tag/");
+    feed.split("<entry>")
+        .skip(1)
+        .filter_map(|entry| {
+            let href = entry
+                .split("href=\"")
+                .skip(1)
+                .filter_map(|rest| rest.split_once('"').map(|(u, _)| u))
+                .find(|u| {
+                    u.to_ascii_lowercase()
+                        .contains(&needle.to_ascii_lowercase())
+                })?;
+            let lower = href.to_ascii_lowercase();
+            let at = lower.find(&needle.to_ascii_lowercase())?;
+            let raw = &href[at + needle.len()..];
+            let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+            let tag = percent_decode(raw);
+            (!tag.is_empty()).then_some(tag)
+        })
+        .collect()
+}
+
+/// One entry of `/repos/{owner}/{repo}/releases`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Release {
+    #[serde(deserialize_with = "non_empty")]
+    tag_name: Option<String>,
+    draft: Option<bool>,
+}
+
+/// One entry of `/repos/{owner}/{repo}/tags`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Tag {
+    #[serde(deserialize_with = "non_empty")]
+    name: Option<String>,
+}
 
 /// GitHub: a `pkg:github/<owner>/<repo>` reference has no package registry —
 /// the repository itself is the upstream.

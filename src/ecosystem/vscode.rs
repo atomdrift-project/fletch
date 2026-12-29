@@ -221,6 +221,17 @@ pub(crate) fn marketplace(
     Ok(record)
 }
 
+/// Every version the VS Code Marketplace lists for `c`.
+pub(crate) fn marketplace_versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    c.pair()?;
+    let ext = marketplace_extension(&extension_id(c), net, cache)?;
+    Ok(ext.versions.into_iter().filter_map(|v| v.version).collect())
+}
+
 /// The id both stores know an extension by: `publisher.name`, decoded.
 fn extension_id(c: &Coordinates<'_>) -> String {
     format!("{}.{}", c.namespace().concat(), c.name())

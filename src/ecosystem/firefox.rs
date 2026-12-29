@@ -14,6 +14,18 @@ use crate::registry::RegistryError;
 /// `/<slug>/versions/<version>/` one release's document.
 const AMO_API: &str = "https://addons.mozilla.org/api/v5/addons/addon";
 
+/// Every version AMO lists on the add-on's newest page of releases.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let slug = c.bare_name(&[])?;
+    let url = format!("{AMO_API}/{slug}/versions/?page_size=50");
+    let page: AddonVersions = fetch_json(&url, net, cache)?;
+    Ok(page.results.into_iter().filter_map(|v| v.version).collect())
+}
+
 /// Resolve a Firefox Add-ons slug to the XPI AMO serves, as `(version, url)`.
 /// A requested version goes through the immutable per-version endpoint, so an
 /// old pin can never be silently replaced by the latest release. Without a
@@ -233,6 +245,7 @@ struct AddonVersions {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ListedVersion {
+    version: Option<String>,
     reviewed: Option<String>,
     created: Option<String>,
 }

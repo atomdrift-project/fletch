@@ -10,6 +10,28 @@ use crate::ecosystem::{
 use crate::fetch::{BlobCache, Fetch};
 use crate::registry::RegistryError;
 
+/// Every version an Anaconda.org channel lists for `c`.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let name = c.encoded_name();
+    let owner = anaconda_owner(c.purl().qualifier("channel"))?;
+    let doc: Package = fetch_json(
+        &format!("https://api.anaconda.org/package/{owner}/{name}"),
+        net,
+        cache,
+    )?;
+    let mut seen = std::collections::BTreeSet::new();
+    for file in doc.files {
+        if let Some(version) = file.version {
+            seen.insert(version);
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
 /// Anaconda.org's package document for the PURL's `channel` (conda-forge by
 /// default): every file with its upload time, and lifetime downloads. A
 /// channel has no per-version record, so the earliest upload of a version is

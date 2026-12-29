@@ -8,17 +8,28 @@ use crate::fetch::{BlobCache, Fetch};
 use crate::purl::encode_component;
 use crate::registry::RegistryError;
 
-/// JSR's native API: the package record (description, repository, latest)
-/// plus the release's own version document (its `createdAt` publish time and
-/// `yanked` flag). The PURL names the package `@scope/name`.
-pub(crate) fn lookup(
+/// Every non-yanked version JSR lists for `c` in its package `meta.json`.
+pub(crate) fn versions(
     c: &Coordinates<'_>,
     net: &dyn Fetch,
     cache: &BlobCache,
-) -> Result<Registry, RegistryError> {
-    // Exactly `@scope/name`, both `[a-z0-9-]` as JSR spells them, so they
-    // fill the URL as they are and a lenient `@@@std/path` never borrows
-    // `@std/path`'s record.
+) -> Result<Vec<String>, RegistryError> {
+    let (scope, pkg) = parse_jsr_name(c)?;
+    let meta: Meta = fetch_json(
+        &format!("https://jsr.io/@{scope}/{pkg}/meta.json"),
+        net,
+        cache,
+    )?;
+    Ok(meta
+        .versions
+        .into_iter()
+        .filter(|(_, info)| info.yanked != Some(true))
+        .map(|(version, _)| version)
+        .collect())
+}
+
+/// Extract validated `(scope, pkg)` segments for JSR.
+fn parse_jsr_name<'a>(c: &'a Coordinates<'_>) -> Result<(&'a str, &'a str), RegistryError> {
     let jsr_segment = |s: &str| {
         !s.is_empty()
             && s.bytes()
@@ -28,14 +39,40 @@ pub(crate) fn lookup(
         [scope] => Some((scope.strip_prefix('@').unwrap_or(scope), c.name())),
         _ => None,
     };
-    let Some((scope, pkg)) = names.filter(|(scope, pkg)| jsr_segment(scope) && jsr_segment(pkg))
-    else {
-        tracing::debug!(
-            purl = %c.purl().to_string().escape_debug(),
-            "JSR lookup refused: not an @scope/name package"
-        );
-        return Err(RegistryError::UnsafeCoordinate);
-    };
+    names
+        .filter(|(scope, pkg)| jsr_segment(scope) && jsr_segment(pkg))
+        .ok_or_else(|| {
+            tracing::debug!(
+                purl = %c.purl().to_string().escape_debug(),
+                "JSR lookup refused: not an @scope/name package"
+            );
+            RegistryError::UnsafeCoordinate
+        })
+}
+
+/// JSR's package `meta.json` document.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Meta {
+    versions: std::collections::BTreeMap<String, MetaVersion>,
+}
+
+/// One version entry in JSR's `meta.json`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MetaVersion {
+    yanked: Option<bool>,
+}
+
+/// JSR's native API: the package record (description, repository, latest)
+/// plus the release's own version document (its `createdAt` publish time and
+/// `yanked` flag). The PURL names the package `@scope/name`.
+pub(crate) fn lookup(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Registry, RegistryError> {
+    let (scope, pkg) = parse_jsr_name(c)?;
     let doc: Package = fetch_json(
         &format!("https://api.jsr.io/scopes/{scope}/packages/{pkg}"),
         net,

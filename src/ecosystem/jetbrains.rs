@@ -13,6 +13,45 @@ use crate::registry::RegistryError;
 /// The Marketplace API root.
 const API: &str = "https://plugins.jetbrains.com/api";
 
+/// Every version on the JetBrains Marketplace plugin's newest page of updates.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let id = resolve_plugin_id(c, net, cache)?;
+    let updates: Vec<PluginUpdate> =
+        fetch_json(&format!("{API}/plugins/{id}/updates?size=50"), net, cache)?;
+    Ok(updates.into_iter().filter_map(|u| u.version).collect())
+}
+
+/// Resolve a JetBrains plugin's numeric id from a numeric coordinate or xmlId.
+fn resolve_plugin_id(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<String, RegistryError> {
+    let path = c.bare_name(&[])?;
+    if path.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(path.to_string());
+    }
+    let search: PluginSearch = fetch_json(
+        &format!("{API}/searchPlugins?search={path}&max=20"),
+        net,
+        cache,
+    )?;
+    search
+        .plugins
+        .iter()
+        .filter(|p| p.xml_id.as_deref() == Some(c.name()))
+        .find_map(|p| p.id)
+        .map(|id| id.to_string())
+        .ok_or_else(|| {
+            tracing::debug!(xml_id = %c.name().escape_debug(), "no JetBrains plugin has this xmlId");
+            RegistryError::NotFound
+        })
+}
+
 /// Look up the plugin `c` names: its numeric id, or an `xmlId` resolved
 /// through search; then its listing and the update this record describes —
 /// the requested version's, or the latest. A requested version the
@@ -22,26 +61,7 @@ pub(crate) fn lookup(
     net: &dyn Fetch,
     cache: &BlobCache,
 ) -> Result<Registry, RegistryError> {
-    let path = c.bare_name(&[])?;
-    let id = if path.bytes().all(|b| b.is_ascii_digit()) {
-        path.to_string()
-    } else {
-        let search: PluginSearch = fetch_json(
-            &format!("{API}/searchPlugins?search={path}&max=20"),
-            net,
-            cache,
-        )?;
-        let Some(id) = search
-            .plugins
-            .iter()
-            .filter(|p| p.xml_id.as_deref() == Some(c.name()))
-            .find_map(|p| p.id)
-        else {
-            tracing::debug!(xml_id = %c.name().escape_debug(), "no JetBrains plugin has this xmlId");
-            return Err(RegistryError::NotFound);
-        };
-        id.to_string()
-    };
+    let id = resolve_plugin_id(c, net, cache)?;
     let doc: Plugin = fetch_json(&format!("{API}/plugins/{id}"), net, cache)?;
     let url = match c.encoded_version() {
         Some(v) => format!("{API}/plugins/{id}/updates?version={v}"),

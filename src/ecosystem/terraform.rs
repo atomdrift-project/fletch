@@ -16,6 +16,22 @@ use crate::registry::RegistryError;
 /// The registry's provider API root.
 const PROVIDERS: &str = "https://registry.terraform.io";
 
+/// Every version the Terraform Registry lists for the provider `c` names.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let (namespace, name) = c.pair()?;
+    let url = format!("{PROVIDERS}/v1/providers/{namespace}/{name}/versions");
+    let list: VersionList = fetch_json(&url, net, cache)?;
+    Ok(list
+        .versions
+        .into_iter()
+        .filter_map(|v| v.version)
+        .collect())
+}
+
 /// A Terraform provider zip, from the registry's download API. That API
 /// answers one platform per request, so this builds one candidate rather than
 /// the whole matrix: the `linux_amd64` build a CI runner installs, or, for a

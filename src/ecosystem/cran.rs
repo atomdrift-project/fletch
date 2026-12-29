@@ -10,6 +10,17 @@ use crate::ecosystem::{
 use crate::fetch::{BlobCache, Fetch};
 use crate::registry::RegistryError;
 
+/// Every version crandb lists for `c`.
+pub(crate) fn versions(
+    c: &Coordinates<'_>,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let name = c.encoded_name();
+    let doc: Package = fetch_json(&format!("https://crandb.r-pkg.org/{name}/all"), net, cache)?;
+    Ok(doc.versions.into_keys().collect())
+}
+
 /// crandb's all-versions document: every release's DESCRIPTION (title,
 /// license, maintainer, `Date/Publication`), a timeline dating each one, and
 /// which is latest.
