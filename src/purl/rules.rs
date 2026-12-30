@@ -101,7 +101,22 @@ const LOWER_PATH: TypeRules = TypeRules {
 /// `ebuild`, `nix`, `winget`) or proposal (`powershell`), and else the store's
 /// own (`edge-extension`, after `chrome-extension`).
 static TYPES: &[(&str, TypeRules)] = &[
+    (
+        "agent-skill",
+        TypeRules {
+            namespace: Namespace::Required,
+            namespace_case: Case::Lower,
+            ..BASE
+        },
+    ),
     ("alpm", DISTRO),
+    (
+        "ansible",
+        TypeRules {
+            namespace: Namespace::Required,
+            ..LOWER_PATH
+        },
+    ),
     ("apk", DISTRO),
     ("appflare", BASE),
     ("aqua", REQUIRED),
@@ -268,7 +283,16 @@ static TYPES: &[(&str, TypeRules)] = &[
         },
     ),
     ("netbsd", BASE),
-    ("nix", BASE),
+    (
+        "nix",
+        TypeRules {
+            namespace: Namespace::Required,
+            namespace_case: Case::Lower,
+            qualifiers: &["flakeref", "commit", "system", "output"],
+            artifact_qualifiers: &["system", "output"],
+            ..BASE
+        },
+    ),
     ("npm", BASE),
     ("nuget", PROHIBITED),
     (
@@ -284,6 +308,13 @@ static TYPES: &[(&str, TypeRules)] = &[
     ("ollama", REQUIRED),
     ("opam", PROHIBITED),
     ("openbsd", BASE),
+    (
+        "opentofu",
+        TypeRules {
+            namespace: Namespace::Required,
+            ..LOWER_PATH
+        },
+    ),
     (
         "otp",
         TypeRules {
@@ -302,6 +333,7 @@ static TYPES: &[(&str, TypeRules)] = &[
             ..PROHIBITED
         },
     ),
+    ("pulumi", LOWER_PATH),
     (
         "pypi",
         TypeRules {
@@ -358,11 +390,27 @@ static TYPES: &[(&str, TypeRules)] = &[
         },
     ),
     (
+        "terraform-module",
+        TypeRules {
+            namespace: Namespace::Required,
+            ..LOWER_PATH
+        },
+    ),
+    (
         "vcpkg",
         TypeRules {
             qualifiers: &["port_version", "repository_revision", "triplet"],
             artifact_qualifiers: &["triplet"],
             ..PROHIBITED
+        },
+    ),
+    (
+        "virtual",
+        TypeRules {
+            namespace: Namespace::Required,
+            name_case: Case::Lower,
+            version_case: Case::Lower,
+            ..BASE
         },
     ),
     (
@@ -454,6 +502,7 @@ pub(super) fn fold_legacy(purl: &mut Purl) {
             purl.namespace = vec!["homebrew".to_owned(), "cask".to_owned()];
             Some("brew")
         }
+        "ansible-galaxy" | "galaxy" => Some("ansible"),
         "homebrew" => Some("brew"),
         "choco" => Some("chocolatey"),
         "crates" => Some("cargo"),
@@ -461,11 +510,18 @@ pub(super) fn fold_legacy(purl: &mut Purl) {
         "firefox-addon" | "mozilla" => Some("firefox"),
         "gentoo" | "portage" => Some("ebuild"),
         "go" => Some("golang"),
-        "nixpkgs" => Some("nix"),
+        "nixpkgs" => {
+            if purl.namespace.is_empty() {
+                purl.namespace = vec!["nixpkgs".to_owned()];
+            }
+            Some("nix")
+        }
         "packagist" => Some("composer"),
         "pip" => Some("pypi"),
         "powershellgallery" | "psgallery" => Some("powershell"),
         "rubygems" => Some("gem"),
+        "terraform-modules" => Some("terraform-module"),
+        "tofu" | "open-tofu" => Some("opentofu"),
         "wordpress-plugin" => Some("wordpress"),
         other => distro_vendor(other).map(|(spec, vendor)| {
             purl.namespace = vec![vendor.to_owned()];

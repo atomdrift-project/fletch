@@ -95,7 +95,33 @@ fn store_names_fold_onto_one_type() {
             "pkg:brew/homebrew/cask/firefox@162.0",
             &["pkg:homebrew-cask/Firefox@162.0", "pkg:cask/firefox@162.0"][..],
         ),
-        ("pkg:nix/jq@1.8.2", &["pkg:nixpkgs/jq@1.8.2"]),
+        (
+            "pkg:nix/nixpkgs/jq@1.8.2",
+            &["pkg:nixpkgs/jq@1.8.2", "pkg:nix/Nixpkgs/jq@1.8.2"],
+        ),
+        (
+            "pkg:ansible/community/general@9.5.0",
+            &[
+                "pkg:ansible-galaxy/Community/General@9.5.0",
+                "pkg:galaxy/community/general@9.5.0",
+            ],
+        ),
+        (
+            "pkg:terraform-module/terraform-aws-modules/vpc/aws@5.16.0",
+            &["pkg:terraform-modules/Terraform-AWS-Modules/VPC/AWS@5.16.0"],
+        ),
+        (
+            "pkg:opentofu/hashicorp/aws@6.75.0",
+            &[
+                "pkg:tofu/HashiCorp/AWS@6.75.0",
+                "pkg:open-tofu/hashicorp/aws@6.75.0",
+            ],
+        ),
+        ("pkg:pulumi/aws@7.58.0", &["pkg:pulumi/AWS@7.58.0"]),
+        (
+            "pkg:virtual/compiler/c-plus-plus@2014",
+            &["pkg:virtual/compiler/C-Plus-Plus@2014"],
+        ),
         (
             "pkg:ebuild/app-misc/ani-cli@1.3.0",
             &[
