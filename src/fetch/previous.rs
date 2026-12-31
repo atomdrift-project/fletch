@@ -25,6 +25,9 @@ use crate::purl::PurlError;
 /// one of several targets (`33.1.0-jre`), from the last of its own kind or
 /// the last release. Withdrawn releases are passed over.
 ///
+/// A GitHub branch (`master`) is not a version, and is compared with the
+/// repository's latest release. A commit hash is not: it may be older than that.
+///
 /// # Errors
 /// [`Unresolved::Unsupported`] for a PURL that names no version, or whose
 /// registry fletch reads no version list from. [`ResolveError::Failed`] when
@@ -48,7 +51,19 @@ pub fn previous_version(
         "pypi" => Order::Pep440,
         _ => Order::Numbers,
     };
-    let previous = order.before(version, listed.iter().map(String::as_str));
+    let mut previous = order.before(version, listed.iter().map(String::as_str));
+    let tags;
+    if previous.is_none() && purl.typ() == "github" {
+        if is_branch(version) {
+            previous = latest_release(version, &listed);
+        } else if let Some((prefix, ..)) = numbered(version) {
+            // GitHub lists only its newest releases, of every package in the
+            // repository; this one's last may be further back.
+            tags = github::tags(&c, prefix, net, cache)?;
+            previous = order.before(version, tags.iter().map(String::as_str));
+            tracing::debug!(locator = %purl, prefix, tags = tags.len(), previous, "read tags");
+        }
+    }
     tracing::debug!(locator = %purl, listed = listed.len(), previous, "previous version");
     let Some(previous) = previous else {
         return Ok(None);
@@ -292,6 +307,34 @@ impl Order {
     }
 }
 
+/// Whether a GitHub ref names no version and no commit, as a branch does.
+fn is_branch(version: &str) -> bool {
+    !looks_like_commit_sha(version) && numbered(version).is_none()
+}
+
+/// The release a branch is compared with, of `listed`, newest first: the
+/// highest of the line released last. A repository of many packages tags a line
+/// for each, and every tag holds the whole repository, so the newest is the
+/// closest; the highest of its line, since a fix to an old version may be newer.
+/// A prerelease only when there is no release. Tags without a version
+/// (`nightly`) move as branches do, and are passed over.
+fn latest_release<'a>(branch: &str, listed: &'a [String]) -> Option<&'a str> {
+    // A moving tag is itself listed; what was released before it follows it.
+    let after = listed.iter().position(|tag| tag == branch);
+    let tags = || {
+        listed[after.map_or(0, |at| at + 1)..]
+            .iter()
+            .map(String::as_str)
+            .filter(|tag| numbered(tag).is_some())
+    };
+    let stable = |tag: &str| Order::Numbers.kind(tag).is_none();
+    let newest = tags().find(|tag| stable(tag)).or_else(|| tags().next())?;
+    tags()
+        .filter(|tag| stable(tag) == stable(newest))
+        .filter(|tag| Order::Numbers.compare(tag, newest).is_some())
+        .max_by(|a, b| Order::Numbers.compare(a, b).unwrap_or(Ordering::Equal))
+}
+
 /// Whether `version` looks like a git commit SHA (7..=40 hex chars, either
 /// full 40-char hex or containing at least one hex letter so numeric calvers
 /// like `20260101` are not rejected).
@@ -301,13 +344,22 @@ fn looks_like_commit_sha(version: &str) -> bool {
         && (version.len() == 40 || version.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
-/// Split an optional tag prefix (`release-1.2.3`, `pkg/v1.2.3`, `rust-v1.2.3`)
-/// from its version tail. Bare `v1.2.3` / `V1.2.3` / `=1.2.3` keep an empty
+/// Split an optional tag prefix (`release-1.2.3`, `pkg/v1.2.3`, `rust-v1.2.3`,
+/// `pkg==1.2.3`, `@scope/pkg@1.2.3`) from its version tail. Bare `v1.2.3` / `V1.2.3` / `=1.2.3` keep an empty
 /// prefix so `v1.2.3` and `1.2.3` order together.
 fn split_tag_prefix(version: &str) -> (&str, &str) {
     let bare = version.trim_start_matches(['v', 'V', '=']);
     if bare.starts_with(|c: char| c.is_ascii_digit()) {
         return ("", bare);
+    }
+    // These only ever end a package's name, which may itself hold a `-3`.
+    for separator in ["==", "@"] {
+        if let Some((_, rest)) = version.rsplit_once(separator) {
+            let rest = rest.trim_start_matches(['v', 'V']);
+            if rest.starts_with(|c: char| c.is_ascii_digit()) {
+                return version.split_at(version.len() - rest.len());
+            }
+        }
     }
     for (idx, ch) in version.char_indices() {
         if matches!(ch, '/' | '-' | '_') {
@@ -849,6 +901,131 @@ mod tests {
             Ok(Some("pkg:github/o/a@v1.0.0".into())),
             "anonymous falls back from releases.atom to tags.atom"
         );
+    }
+
+    #[test]
+    fn package_tags_follow_their_own_package() {
+        let listed = [
+            "langchain-core==1.9.8",
+            "langchain-openrouter==0.3.1",
+            "langchain-core==1.9.7",
+            "langchain-openrouter==0.3.0",
+            "@scope/pkg-3d@2.0.0",
+            "@scope/pkg-3d@1.9.0",
+        ];
+        let before = |new: &str| Order::Numbers.before(new, listed.iter().copied());
+        assert_eq!(
+            before("langchain-core==1.9.8"),
+            Some("langchain-core==1.9.7")
+        );
+        assert_eq!(
+            before("langchain-openrouter==0.3.1"),
+            Some("langchain-openrouter==0.3.0")
+        );
+        assert_eq!(before("@scope/pkg-3d@2.0.0"), Some("@scope/pkg-3d@1.9.0"));
+        assert_eq!(before("langchain-core==1.9.7"), None);
+    }
+
+    #[test]
+    fn a_github_release_older_than_the_listed_ones_is_found_by_its_tag() {
+        const TAGS: &str = "https://github.com/o/r.git/git-upload-pack";
+        let listing = Fixtures::default().with_github_token().with(
+            "https://api.github.com/repos/o/r/releases?per_page=100",
+            br#"[{"tag_name":"core==1.9.8"},{"tag_name":"router==0.3.1"},{"tag_name":"core==1.9.7"}]"#,
+        );
+        let previous = |version: &str, net: &Fixtures| {
+            previous_version(
+                &format!("pkg:github/o/r@{version}"),
+                net,
+                &BlobCache::disabled(),
+            )
+        };
+        let net = listing.clone().with(
+            TAGS,
+            b"0044356becf677334cfa6c8b8b1e559a661214309612b refs/tags/router==0.2.9\n\
+              0044456becf677334cfa6c8b8b1e559a661214309612b refs/tags/router==0.3.0\n\
+              0044556becf677334cfa6c8b8b1e559a661214309612b refs/tags/router==0.3.1\n0000",
+        );
+        assert_eq!(
+            previous("router==0.3.1", &net),
+            Ok(Some("pkg:github/o/r@router%3D%3D0.3.0".into()))
+        );
+        // The first of its package.
+        assert_eq!(previous("router==0.2.9", &net), Ok(None));
+        // One the releases answer asks for no tags.
+        assert_eq!(
+            previous("core==1.9.8", &listing),
+            Ok(Some("pkg:github/o/r@core%3D%3D1.9.7".into()))
+        );
+        // A listing cut short, or none, does not say there is no release.
+        let cut = listing.clone().with(TAGS, b"0044356becf677334cfa6c8b8");
+        assert_eq!(
+            previous("router==0.3.1", &cut),
+            Err(Unresolved::InvalidResponse.into())
+        );
+        assert!(matches!(
+            previous("router==0.3.1", &listing),
+            Err(ResolveError::Failed(_))
+        ));
+        // A line of its own in the request is refused, not sent.
+        assert_eq!(
+            previous("a%0Ab==1.0", &net),
+            Err(Unresolved::UnsafeCoordinate.into())
+        );
+    }
+
+    #[test]
+    fn a_github_branch_follows_the_latest_release() {
+        let previous = |version: &str, tags: &[&str]| {
+            let releases: Vec<_> = tags
+                .iter()
+                .map(|tag| serde_json::json!({"tag_name": tag}))
+                .collect();
+            let net = Fixtures::default()
+                .with_github_token()
+                .with(
+                    "https://api.github.com/repos/o/r/releases?per_page=100",
+                    serde_json::json!(releases).to_string().as_bytes(),
+                )
+                .with("https://github.com/o/r.git/git-upload-pack", b"0000");
+            previous_version(
+                &format!("pkg:github/o/r@{version}"),
+                &net,
+                &BlobCache::disabled(),
+            )
+            .expect("resolves")
+        };
+        let release = |tag: &str| Some(format!("pkg:github/o/r@{tag}"));
+
+        // The newest line in a repository of many packages.
+        assert_eq!(
+            previous("master", &["core==1.9.8", "openai==3.0.0", "core==1.9.7"]),
+            release("core%3D%3D1.9.8")
+        );
+        // Not a later fix to an old version, a prerelease or a moving tag.
+        assert_eq!(
+            previous("main", &["nightly", "v3.0.0-rc.1", "v1.9.9", "v2.1.0"]),
+            release("v2.1.0")
+        );
+        assert_eq!(
+            previous("main", &["v0.1.0-rc.1", "v0.1.0-rc.2"]),
+            release("v0.1.0-rc.2")
+        );
+        // A moving tag follows what was released before it.
+        assert_eq!(
+            previous("nightly", &["v2.0.0", "nightly", "v1.0.0"]),
+            release("v1.0.0")
+        );
+        // A commit may be older than the latest release, and a first version
+        // has none before it.
+        for version in [
+            "3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "deadbee",
+            "v1.0.0",
+        ] {
+            assert_eq!(previous(version, &["v1.0.0"]), None, "{version}");
+        }
+        assert_eq!(previous("main", &["nightly"]), None);
     }
 
     #[test]

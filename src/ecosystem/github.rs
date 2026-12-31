@@ -4,7 +4,9 @@ use filefacts::{Ecosystem, Registry};
 use serde::Deserialize;
 
 use crate::ecosystem::{Coordinates, decode, flag, non_empty, unix_secs};
-use crate::fetch::{BlobCache, Fetch, cached_github_api, cached_metadata_status, percent_decode};
+use crate::fetch::{
+    BlobCache, Fetch, cached_github_api, cached_metadata_status, cached_post, percent_decode,
+};
 use crate::registry::RegistryError;
 
 /// Whether `segment` is a valid GitHub owner or repository name.
@@ -86,6 +88,55 @@ fn versions_from_atom(
         }
     }
     Ok(Vec::new())
+}
+
+/// Every tag that begins with `prefix`, in name order: for a release older than
+/// the page [`versions`] reads, as in a repository of many packages.
+///
+/// Asked of the repository itself, as `git ls-remote` does, which needs no
+/// token and is not metered as the REST API is. Git's protocol version 2 lists
+/// only the refs asked for; the older listing of a large repository is tens of
+/// megabytes.
+pub(crate) fn tags(
+    c: &Coordinates<'_>,
+    prefix: &str,
+    net: &dyn Fetch,
+    cache: &BlobCache,
+) -> Result<Vec<String>, RegistryError> {
+    let (owner, repo) = c.pair()?;
+    // A newline in the prefix would add a line to the request. No tag holds one.
+    if !is_github_name(owner)
+        || !is_github_name(repo)
+        || prefix.len() > 1024
+        || prefix.contains(|c: char| c.is_control() || c == ' ')
+    {
+        return Err(RegistryError::UnsafeCoordinate);
+    }
+    // Each line leads with its length in hex, those four digits included.
+    let line = |text: &str| format!("{:04x}{text}", text.len() + 4);
+    let query = format!(
+        "{}0001{}0000",
+        line("command=ls-refs\n"),
+        line(&format!("ref-prefix refs/tags/{prefix}\n"))
+    );
+    let url = format!("https://github.com/{owner}/{repo}.git/git-upload-pack");
+    let headers = [
+        ("Content-Type", "application/x-git-upload-pack-request"),
+        ("Git-Protocol", "version=2"),
+    ];
+    let answer = cached_post(&url, query.as_bytes(), &headers, net, cache)?;
+    // `{length}{hash} refs/tags/{tag}` lines, ended by an empty one.
+    let answer = String::from_utf8_lossy(&answer);
+    let Some(refs) = answer.strip_suffix("0000") else {
+        return Err(RegistryError::Malformed {
+            url,
+            reason: "ref listing has no end".into(),
+        });
+    };
+    Ok(refs
+        .lines()
+        .filter_map(|line| Some(line.split_once(" refs/tags/")?.1.to_owned()))
+        .collect())
 }
 
 /// Extract tag names from `<entry>` links pointing at
