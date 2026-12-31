@@ -343,7 +343,7 @@ fn flag(set: Option<bool>, label: &str) -> Option<String> {
 /// for a value off its scale, so every marketplace's rating reads the same
 /// way. (The AUR's popularity score has no scale; it is stored as reported.)
 fn five_star(value: f64, max: f64) -> Option<f32> {
-    (value.is_finite() && (0.0..=max).contains(&value)).then(|| (value * 5.0 / max) as f32)
+    (value.is_finite() && (0.0..=max).contains(&value)).then_some((value * 5.0 / max) as f32)
 }
 
 /// Resolve through a per-version document that, once published, never
@@ -540,7 +540,7 @@ fn set_timeline(record: &mut Registry, times: impl IntoIterator<Item = u64>) {
 /// as a float. `None` for a negative, non-finite, or out-of-range value, never
 /// the epoch.
 fn secs_from_millis(ms: f64) -> Option<u64> {
-    (ms.is_finite() && (0.0..1.0e18).contains(&ms)).then(|| (ms / 1000.0) as u64)
+    (ms.is_finite() && (0.0..1.0e18).contains(&ms)).then_some((ms / 1000.0) as u64)
 }
 
 /// Parse a registry timestamp to Unix seconds. The shapes registries emit:

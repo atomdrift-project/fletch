@@ -1886,8 +1886,16 @@ mod tests {
         assert!(started.elapsed() < SEND_TIMEOUT);
 
         drop(listener);
+        // Windows retries TCP SYN on a closed loopback port for ~1-2 s before
+        // returning WSAECONNREFUSED, which would outrun the 100 ms client above.
+        let refused = HttpFetch::with_timeout(Duration::from_secs(5))
+            .expect("client")
+            .client
+            .get(&url)
+            .send()
+            .expect_err("connection refused");
         assert!(matches!(
-            send_failure(send()),
+            send_failure(refused),
             SendFailure::Connecting(FetchError::Transport(_))
         ));
     }
