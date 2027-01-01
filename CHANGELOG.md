@@ -2,6 +2,22 @@
 
 All notable changes to fletch. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.5.0 (2027-01-01)
+
+### Features
+
+- `previous_version` names the release before a given one, by version order, so you know what to diff against.
+- GitHub branches such as `main` are compared with the latest release, since a branch is not a version.
+- Debian source and binary packages are now fetched from snapshot.debian.org, which keeps every version Debian ever published.
+- `HttpFetch::trusting` lets you reach one internal server you name; cloud metadata stays blocked, even then.
+- Commands in `SKILL.md` and other AI agent instructions are now followed, because agents run whatever they read.
+- Package URLs for Ansible, OpenTofu, Pulumi, Terraform modules and agent skills are now understood.
+
+### Fixes
+
+- Packages fetched with `npm pack`, npm exec, pip download, pip wheel or gem fetch are no longer missed.
+- Nix package URLs now require a namespace; the old `nixpkgs` type still works and fills it in.
+
 ## 3.4.1 (2026-12-22)
 
 ### Security
