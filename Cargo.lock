@@ -583,7 +583,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.7.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#b6c8f86d40767347bbda240e791df44f9961b6ec"
+source = "git+https://github.com/atomdrift-project/filefacts.git#05fbfd25957de9b936a2a70ddb29bd526ed10066"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -2575,7 +2575,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#b6c8f86d40767347bbda240e791df44f9961b6ec"
+source = "git+https://github.com/atomdrift-project/filefacts.git#05fbfd25957de9b936a2a70ddb29bd526ed10066"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -3121,7 +3121,7 @@ dependencies = [
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#b6c8f86d40767347bbda240e791df44f9961b6ec"
+source = "git+https://github.com/atomdrift-project/filefacts.git#05fbfd25957de9b936a2a70ddb29bd526ed10066"
 dependencies = [
  "liblzma",
 ]
